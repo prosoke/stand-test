@@ -10,8 +10,13 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    MobileSafe    = false,       -- false = tie on everywhere (default) | true = no tie | 'auto' = off on phones/tablets
-                                 -- (on = old kick workaround; the real cause was likely the 1e29 void, now gone)
+    TieMethod     = 'ref',       -- 'ref' = Revenant "dh" tie (laundered PhysicsRepRootRef) | 'part' = old
+                                 -- PhysicsRepRootPart (dead post-rollout) | 'off' = CFrame only
+    TieWrite      = 'hidden',    -- how the ref tie is written: 'hidden' = sethiddenproperty | 'engine' =
+                                 -- setscriptable + plain assignment (the game's own setter). Run
+                                 -- "tietest <name>" on the kicking device to see which one is safe there.
+    TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+                                 -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
     EvadeHop      = 0.12,        -- loop kill modes: seconds between random re-teleports
@@ -43,6 +48,7 @@ local PLACES = {
 local COMMANDS = {
     { name="bring",    arg="player", desc="carry the target to you" },
     { name="knock",    arg="player", desc="knock the target (normal kill, no stomp)" },
+    { name="tietest",  arg="player", desc="find which tie step kicks: tietest <name> [start phase 1-6]" },
     { name="kill",     arg="player", desc="normal kill the target (knock + stomp)" },
     { name="lkill",    arg="player", desc="normal kill every respawn until stop" },
     { name="knife",    arg="player", desc="knife kill the target (knock + stomp)" },
@@ -648,15 +654,12 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- mobile-safe: true = no tie, 'auto' = no tie on a touch device with no keyboard, else tie everywhere
-MobileSafe = S.MobileSafe == true
-if S.MobileSafe == 'auto' then
-    pcall(function()
-        local u = game:GetService("UserInputService")
-        MobileSafe = u.TouchEnabled and not u.KeyboardEnabled
-    end)
-end
-if MobileSafe then warn("[Stand] mobile-safe mode: CFrame-only movement (no tie)") end
+-- tie method 'ref' (default) / 'part' / 'off'; write route 'hidden' (default) / 'engine'
+TieMethod = S.TieMethod
+if S.MobileSafe == true then TieMethod = 'off' end   -- old setting name
+if TieMethod ~= 'part' and TieMethod ~= 'off' then TieMethod = 'ref' end
+TieWrite = S.TieWrite == 'engine' and 'engine' or 'hidden'
+warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite)
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -707,6 +710,25 @@ function Report(msg)
     msg = tostring(msg)
     if writefile then pcall(function() writefile("stand_status.txt", os.clock() .. "\n" .. msg) end) end
     pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = msg, Duration = 3 }) end)
+end
+
+-- KICK BREADCRUMB: the step the stand is on goes to stand_crumb.txt (only when it CHANGES, so no per-frame
+-- writes). A kick can't run any code, so the next load reads what was left there: anything but "idle" =
+-- the step we were on when the connection died. Kept in stand_lastkick.txt and toasted on load.
+CrumbLast = nil
+function Crumb(step)
+    if step == CrumbLast or not writefile then return end
+    CrumbLast = step
+    pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " " .. tostring(step))
+end
+do
+    local ok, prev = pcall(function() return isfile and readfile and isfile("stand_crumb.txt") and readfile("stand_crumb.txt") end)
+    if ok and type(prev) == "string" and #prev > 0 and not prev:find(" idle$") then
+        if writefile then pcall(writefile, "stand_lastkick.txt", prev) end
+        warn("[Stand] last step before the previous session ended: " .. prev)
+        task.delay(4, function() Report("last step before the disconnect: " .. prev) end)
+    end
+    Crumb("idle")
 end
 
 -- say something in chat (TextChatService or legacy chat, whichever this server has)
@@ -966,6 +988,7 @@ end
 function Summon()
     Stop()
     follow, noclip = true, true
+    Crumb("idle")
 end
 
 --------------------------------------------------------------------
@@ -1100,12 +1123,38 @@ do
     -- TIE (Revenant PR.tie, "dh" method): PhysicsRepRootRef only takes an InstanceRef; an Instance put in an
     -- attribute comes back as one. Untie = a handle to OUR OWN root (nil is rejected). Never tie to an
     -- anchored part (a knocked body's root is anchored - tying to it froze our replication).
+    -- WRITE ONCE: the old tie re-laundered a FRESH handle and re-wrote the property on every call - up to 3x a
+    -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
+    -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
+    -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
+    local TIE_REFRESH = tonumber(S.TieRefresh) or 0.5
     local holder = Instance.new("Folder")
+    local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)
+        if not part then return nil end
+        local c = hcache[part]
+        if c then return c end
         if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
         local v = holder:GetAttribute("r")
-        if v ~= nil and tostring(v) ~= "nil" then return v end
+        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
         return nil
+    end
+    local function scriptable(myRoot)
+        if KK.ScriptRoot == myRoot then return end
+        KK.ScriptRoot = myRoot
+        pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
+    end
+    -- one PhysicsRepRootRef write. 'hidden' = sethiddenproperty; 'engine' = setscriptable + plain assignment,
+    -- i.e. the game's own setter does the conversion instead of the executor's hidden-property writer
+    local function writeRef(myRoot, h, route)
+        if not (myRoot and h) then return false end
+        KK.Writes = (KK.Writes or 0) + 1
+        scriptable(myRoot)
+        if (route or TieWrite) == 'engine' then
+            return (pcall(function() myRoot.PhysicsRepRootRef = h end))
+        end
+        if not sethiddenproperty then return false end
+        return (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
     local function untie(myRoot)
         if KK.LockedHum then
@@ -1118,18 +1167,32 @@ do
             end)
         end
         if not KK.Tied then return end
-        KK.Tied = false
-        if not (sethiddenproperty and myRoot) then return end
-        local h = handle(myRoot)
-        if h then pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h) end
+        KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
+        if not myRoot then return end
+        Crumb("untie (own-root handle, " .. TieWrite .. ")")
+        if TieMethod == 'part' then
+            if sethiddenproperty then pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", nil) end
+            return
+        end
+        writeRef(myRoot, handle(myRoot))
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
         if part.Anchored then untie(myRoot) return end
-        if sethiddenproperty and not MobileSafe then   -- mobile executors mangle this write -> kick
-            pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
-            local h = handle(part)
-            if h and pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h) then KK.Tied = true end
+        local now = os.clock()
+        local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
+        if TieMethod ~= 'off' and (not same or now - (KK.TieAt or 0) >= TIE_REFRESH) then
+            if not same then
+                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (" .. TieMethod .. ", " .. TieWrite .. ")")
+            end
+            local ok = false
+            if sethiddenproperty and TieMethod == 'part' then
+                -- classic tie (moonstand / skido bot): raw part into PhysicsRepRootPart (ignored post-rollout)
+                ok = pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", part)
+            elseif TieMethod == 'ref' then
+                ok = writeRef(myRoot, handle(part))
+            end
+            if ok then KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now end
         end
         local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
         if hum then
@@ -1164,6 +1227,7 @@ do
     -- leave to strike. Once modes = the plain under-map VOID spot.
     local function hide(r, plr)
         untie(r)
+        Crumb(KK.Safe and "void evade hops" or "void wait")
         if KK.Safe then
             if workspace.FallenPartsDestroyHeight == workspace.FallenPartsDestroyHeight then
                 pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
@@ -1311,6 +1375,7 @@ do
                             if t:IsA("Tool") then t.Parent = bp end
                         end
                     end
+                    Crumb("stomp")
                     pcall(function() MainEvent:FireServer("Stomp") end)
                 end
             end
@@ -1669,6 +1734,87 @@ do
         return nil
     end
     function NormalKill(plr, loop) runKill(plr, loop, "kill", normalDown) end
+
+    --------------------------------------------------------------------
+    -- TIETEST <name> [from]: find the exact step that gets the stand kicked ("There was a problem sending
+    -- data"). Each phase holds 5s 4 studs behind the target (no attacking) and is written to stand_crumb.txt
+    -- BEFORE it starts, so if a phase kicks, the next load toasts that phase. "tietest john 5" = start at 5.
+    -- Phases 4/5 run the real tie() / untie() code, only the write route differs.
+    --------------------------------------------------------------------
+    local TT = {
+        "cframe only, no tie",
+        "launder only (SetAttribute / GetAttribute, nothing written)",
+        "self write (own-root handle once = the untie write, hidden)",
+        "tie target root - hidden (sethiddenproperty), write-once",
+        "tie target root - engine (setscriptable + assignment), write-once",
+        "void evade hops, no tie",
+    }
+    function TieTest(plr, from)
+        if not plr or plr == STAND then return end
+        local gen = CmdGen
+        Stop()
+        Busy, noclip, blocking = true, true, false
+        local oldMethod, oldWrite, oldFall = TieMethod, TieWrite, workspace.FallenPartsDestroyHeight
+        local passed, notes = 0, {}
+        local first = math.max(1, math.min(#TT, math.floor(tonumber(from) or 1)))
+        for i = first, #TT do
+            if gen ~= CmdGen or not plr.Parent then break end
+            local label = "tietest " .. i .. "/" .. #TT .. ": " .. TT[i]
+            Report(label)
+            Crumb(label)
+            TieMethod = 'ref'
+            TieWrite = (i == 5) and 'engine' or 'hidden'
+            if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end) end
+            local t0, writes, okWrites, hopPos, hopAt = os.clock(), 0, 0, nil, 0
+            while gen == CmdGen and os.clock() - t0 < 5 and plr.Parent do
+                rs.Heartbeat:Wait()
+                Busy, follow, noclip = true, false, true
+                local r, tRoot = getRoot(STAND), getRoot(plr)
+                if r and tRoot then
+                    if i == 6 then
+                        local now = os.clock()
+                        if not hopPos or now >= hopAt then
+                            hopPos = Vector3.new(math.random(-EVADE.Range, EVADE.Range),
+                                EVADE.Height + math.random(0, EVADE.Jitter), math.random(-EVADE.Range, EVADE.Range))
+                            hopAt = now + EVADE.Hop
+                        end
+                        r.CFrame = CFrame.new(hopPos)
+                    else
+                        if i == 2 then
+                            writes = writes + 1
+                            if handle(tRoot) then okWrites = okWrites + 1 end
+                        elseif i == 3 and writes == 0 then
+                            writes = 1
+                            if writeRef(r, handle(r), 'hidden') then okWrites = 1 end
+                        elseif i == 4 or i == 5 then
+                            local w0 = KK.Writes or 0
+                            tie(r, tRoot)                      -- the real tie(): writes once + every TieRefresh s
+                            if (KK.Writes or 0) > w0 then
+                                writes = writes + 1
+                                if KK.Tied then okWrites = okWrites + 1 end
+                            end
+                        end
+                        r.CFrame = tRoot.CFrame * CFrame.new(0, 0, 4)
+                    end
+                    still(r)
+                end
+            end
+            untie(getRoot(STAND))
+            if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = oldFall end) end
+            if gen ~= CmdGen or not plr.Parent then break end
+            passed = i
+            if writes > 0 then notes[#notes + 1] = i .. ":" .. okWrites .. "/" .. writes end
+            task.wait(1)   -- gap so a late kick still lands on THIS phase's crumb
+        end
+        TieMethod, TieWrite = oldMethod, oldWrite
+        Busy = false
+        Crumb("idle")
+        local acc = #notes > 0 and (" | accepted writes " .. table.concat(notes, " ")) or ""
+        if passed == #TT then Report("tietest: all " .. #TT .. " phases passed, no kick" .. acc)
+        else Report("tietest: stopped after phase " .. passed .. acc) end
+        warn("[Stand] tietest done: passed " .. passed .. acc)
+        if gen == CmdGen then Summon() end
+    end
     function KnifeKill(plr, loop) runKill(plr, loop, "knife", knifeDown) end
     function FlameKill(plr, loop) runKill(plr, loop, "flame", flameDown) end
 end
@@ -1940,7 +2086,8 @@ end
 do
     local FILE   = "stand_ctrl.txt"
 
-    local NEED_TARGET = { bring=1, grab=1, view=1, knock=1, kill=1, lkill=1, knife=1, loopknife=1, flame=1, loopflame=1 }
+    local NEED_TARGET = { bring=1, grab=1, view=1, knock=1, kill=1, lkill=1, knife=1, loopknife=1, flame=1, loopflame=1,
+        tietest=1 }
 
     -- every word this handler accepts = the shared COMMANDS + aliases (chat routes these here too)
     local KNOWN = { grab=1, refresh=1, vanish=1, autoarmor=1 }
@@ -2017,6 +2164,7 @@ do
                 Report(ok and ("knock: knocked " .. TARGET.Name) or ("knock: couldn't knock " .. TARGET.Name))
                 Summon()
             end
+        elseif cmd == "tietest"   then TieTest(TARGET, words[3])
         elseif cmd == "kill"      then NormalKill(TARGET, false)
         elseif cmd == "lkill"     then NormalKill(TARGET, true)
         elseif cmd == "knife"     then KnifeKill(TARGET, false)
