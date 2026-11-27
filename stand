@@ -10,13 +10,6 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieMethod     = 'ref',       -- DEFAULT: rootref tie (PhysicsRepRootRef) on every platform | 'auto' = 'ref'
-                                 -- on PC, 'part' on mobile | 'part' = old PhysicsRepRootPart | 'off' = CFrame only
-    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC AND mobile.
-                                 -- 'hidden' = setscriptable + sethiddenproperty with an attribute-laundered
-                                 -- handle: the only route that really ties (PC-verified, phone tietest passed).
-                                 -- 'raw' (plain sethiddenproperty with the part) / 'engine' (setscriptable +
-                                 -- assignment): no kick on the phone but no tie either. "tietest <name>" checks.
     TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
@@ -656,10 +649,10 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- tie method 'auto' (default) / 'ref' / 'part' / 'off'; write route 'hidden' (default) / 'engine'.
--- MOBILE: writing PhysicsRepRootRef kicks phone executors ("There was a problem sending data") - Revenant's
--- tie kicks there too, while every tie script that runs fine on the phone (skido, AimPulse bots, moonlol,
--- Olajuwan) only ever writes PhysicsRepRootPart. So 'auto' never touches the Ref on mobile.
+-- THE TIE (fixed, not a setting): PhysicsRepRootRef written with setscriptable + sethiddenproperty and the
+-- attribute-laundered handle ('hidden'). Phone tietest 2026-11-27: the only route that really ties, no kick.
+-- No 'auto' / 'part' / 'off' / MobileSafe any more - old settings blocks that still carry them are ignored
+-- (they silently dropped phones to PhysicsRepRootPart / CFrame-only).
 IsMobile = false
 do
     local ok, mob = pcall(function()
@@ -674,19 +667,8 @@ do
     end)
     IsMobile = ok and mob == true
 end
-TieMethod = tostring(S.TieMethod or 'auto'):lower()
-if S.MobileSafe == true then TieMethod = 'off' end   -- old setting name
-if TieMethod ~= 'ref' and TieMethod ~= 'part' and TieMethod ~= 'off' then
-    TieMethod = IsMobile and 'part' or 'ref'
-end
-TieWrite = tostring(S.TieWrite or 'auto'):lower()
-if TieWrite ~= 'engine' and TieWrite ~= 'hidden' and TieWrite ~= 'raw' then
-    -- 'hidden' everywhere: phone tietest 2026-11-27 = all 6 phases passed with NO kick, and ONLY the
-    -- hidden route (setscriptable + laundered handle) actually tied; 'raw' and 'engine' were accepted
-    -- but did nothing (plain CFrame follow)
-    TieWrite = 'hidden'
-end
-warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite .. (IsMobile and " (mobile)" or ""))
+TieMethod, TieWrite = 'ref', 'hidden'
+warn("[Stand] tie: rootref / hidden" .. (IsMobile and " (mobile)" or ""))
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1209,10 +1191,6 @@ do
         KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
         if not myRoot then return end
         Crumb("untie (own-root handle, " .. TieWrite .. ")")
-        if TieMethod == 'part' then
-            if sethiddenproperty then pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", nil) end
-            return
-        end
         writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
     end
     local function tie(myRoot, part)
@@ -1227,21 +1205,14 @@ do
         -- succeeded or FAILED. This is the lkill crash fix: a failed ref write left KK.Tied = false, so
         -- `same` stayed false and the knock loop's Stepped+inline+deferred calls re-fired ~3x/frame
         -- (~180/s) - the write storm that trips "There was a problem sending data" and kicks the stand.
-        -- Gating on KK.TieAttemptAt caps retries (and steady re-asserts) at ~1/TieRefresh. 'part' still
-        -- writes every call like the reference scripts (the engine drops a remote value).
+        -- Gating on KK.TieAttemptAt caps retries (and steady re-asserts) at ~1/TieRefresh.
         local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
-        if TieMethod ~= 'off' and (TieMethod == 'part' or attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH) then
+        if attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH then
             if not same then
-                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (" .. TieMethod .. ", " .. TieWrite .. ")")
+                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, " .. TieWrite .. ")")
             end
             KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
-            local ok = false
-            if sethiddenproperty and TieMethod == 'part' then
-                -- classic tie (moonstand / skido bot): raw part into PhysicsRepRootPart (ignored post-rollout)
-                ok = pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", part)
-            elseif TieMethod == 'ref' then
-                ok = writeRef(myRoot, part)
-            end
+            local ok = writeRef(myRoot, part)
             if ok then
                 KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
                 if not same then
