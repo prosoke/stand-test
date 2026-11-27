@@ -1182,6 +1182,12 @@ do
     -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
     -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
     local TIE_REFRESH = tonumber(S.TieRefresh) or 1
+    -- HARD WRITE CAP (2026-11-28): at most one PhysicsRepRootRef write (tie OR untie) per WRITE_GAP seconds,
+    -- whatever calls tie()/untie(). Anything that flickers - an anchored root, a desync target that reads
+    -- sane / broken on alternate frames - used to untie + re-tie every frame (untie resets the attempt gate)
+    -- = the write flood behind "There was a problem sending data". Now the worst case is 1/WRITE_GAP writes/s.
+    -- A skipped untie is kept pending and written as soon as the gap allows (unless we re-tied meanwhile).
+    local WRITE_GAP = 0.25
     local holder = Instance.new("Folder")
     local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)
@@ -1207,6 +1213,18 @@ do
         local h = handle(part)
         return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
+    -- the untie write itself (ref to our own root - nil is rejected), held back by the write cap
+    function flushUntie()
+        local r = KK.PendingUntie
+        if not r then return end
+        if KK.Tied or not r.Parent then KK.PendingUntie = nil return end   -- re-tied meanwhile / we respawned
+        if os.clock() - (KK.LastWrite or 0) < WRITE_GAP then return end
+        KK.PendingUntie = nil
+        KK.LastWrite = os.clock()
+        Crumb("untie (own-root handle, " .. TieWrite .. ")")
+        writeRef(r, r)
+    end
+    rs.Heartbeat:Connect(flushUntie)
     local function untie(myRoot)
         if KK.LockedHum then
             local hum = KK.LockedHum
@@ -1222,8 +1240,8 @@ do
         if not KK.Tied then return end
         KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
         if not myRoot then return end
-        Crumb("untie (own-root handle, " .. TieWrite .. ")")
-        writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
+        KK.PendingUntie = myRoot
+        flushUntie()
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
@@ -1241,11 +1259,12 @@ do
         -- (~180/s) - the write storm that trips "There was a problem sending data" and kicks the stand.
         -- Gating on KK.TieAttemptAt caps retries (and steady re-asserts) at ~1/TieRefresh.
         local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
-        if attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH then
+        if (attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH) and now - (KK.LastWrite or 0) >= WRITE_GAP then
             if not same then
                 Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, " .. TieWrite .. ")")
             end
             KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
+            KK.LastWrite = now
             local ok = writeRef(myRoot, part)
             -- diagnostics (local only, no network): say when the executor refuses the tie write, so a
             -- "no tie" can be told apart from "written but the game ignores it". Max one toast per 5s.
