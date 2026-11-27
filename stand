@@ -12,7 +12,7 @@ getgenv().Settings = {
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
     TieFollow     = false,       -- true = also rootref-tie the stand to YOUR root while it follows you. OFF: with it
                                  -- on, follow and lkill stopped reaching their target (2026-11-27)
-    TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+    TieRefresh    = 1,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
@@ -1138,7 +1138,7 @@ do
     -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
     -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
     -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
-    local TIE_REFRESH = tonumber(S.TieRefresh) or 0.5
+    local TIE_REFRESH = tonumber(S.TieRefresh) or 1
     local holder = Instance.new("Folder")
     local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)
