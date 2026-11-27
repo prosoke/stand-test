@@ -1,11 +1,11 @@
 getgenv().Settings = {
     AntiStomp     = true,        -- reset when knocked so the stand can't be stomped / grabbed / bagged
-    AutoMask      = false,        -- buy + wear a mask on every spawn
+    AutoMask      = true,        -- buy + wear a mask on every spawn
     Emote         = false,       -- start in emote mode ("emote on|off" toggles it live)
     EmoteId       = 137057022541237,   -- catalog emote to force (Passinho do Jamal)
-    FPSCAP        = false,        -- true = cap the stand at 30 fps, a number = that cap, false = off
-    LowGraphics   = true,       -- strip textures / effects on the stand's client
-    Hidescreen    = true,       -- turn 3D rendering off on the stand's client
+    FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
+    LowGraphics   = false,       -- strip textures / effects on the stand's client
+    Hidescreen    = false,       -- turn 3D rendering off on the stand's client
 }
 
 --==================================================================
@@ -550,7 +550,7 @@ local S = getgenv().Settings or {}
 -- THE TIE (fixed, not a setting): Revenant's "dh" write (setscriptable + sethiddenproperty(PhysicsRepRootRef,
 -- freshly laundered handle)), sent at most 4x/s - see TIE inside the kill engine.
 TieMethod, TieWrite = 'ref', 'capped'
-warn("[Stand] tie: rootref / capped (max 4 writes/s)")
+warn("[Stand] tie: rootref / capped (2 writes/s)")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1109,12 +1109,11 @@ do
     --   * new target part / new own root -> write (once WRITE_GAP has passed since the last write)
     --   * same target                    -> re-assert once every TIE_REFRESH s, nothing in between
     --   * anchored target part           -> untie ONCE (if tied), never a write per call
-    --   * untie                          -> only if tied; inside WRITE_GAP it waits (flushed on
-    --                                       Heartbeat) and is dropped if we re-tie first
-    -- => hard cap 1/WRITE_GAP = 4 writes/s from every source together, ~1/s steady while glued.
+    --   * untie                          -> only if tied, ALWAYS at once (never delayed - see below)
+    -- => tie writes capped at 1/WRITE_GAP = 2/s from every source; each untie follows a tie.
     -- tie() still zeroes momentum + locks the humanoid every call (local only, no packets).
-    local TIE_REFRESH, WRITE_GAP = 1, 0.25
-    KK.WriteAt, KK.TieRoot, KK.PendingUntie = -1e9, nil, nil
+    local TIE_REFRESH, WRITE_GAP = 0.5, 0.5   -- user 2026-11-28: everything on the tie at 0.5s
+    KK.WriteAt, KK.TieRoot, KK.TieWatch = -1e9, nil, nil
     local holder = Instance.new("Folder")   -- unparented holder for the launder attribute
     local function refHandle(part)
         local ok = pcall(function() holder:SetAttribute("r", part) end)
@@ -1161,46 +1160,48 @@ do
         if not h then return false end
         return (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
+    -- UNTIE IS ALWAYS IMMEDIATE (2026-11-28 lkill "problem sending data" fix). The write-cap build delayed
+    -- untie up to WRITE_GAP (PendingUntie). While it waited, the server still had us tied to the target, so:
+    --   * the target died / reset / respawned / left -> its part is destroyed, our root still points at it =
+    --     every physics packet references an instance with no network id = "There was a problem sending data"
+    --   * hide() threw us 15000+ up / 60000 out while still tied = a giant offset relative to the target
+    -- The last build the user confirmed kick-free (...-pre-strip) untied at once, refused parts outside the
+    -- world and had an AncestryChanged watcher; all three are back. Untie only fires when tied and ties are
+    -- capped at 2/s, so this adds at most 2 more writes/s.
     local function doUntie(myRoot)   -- handle to OUR OWN root (nil is rejected)
-        KK.PendingUntie = nil
         if not (myRoot and myRoot.Parent) then return end
         Crumb("untie")
         writeRef(myRoot, myRoot)
-        KK.TieRoot, KK.LastPart = myRoot, nil
+        KK.TieRoot = myRoot
     end
     local function untie(myRoot)
+        if KK.TieWatch then KK.TieWatch:Disconnect() KK.TieWatch = nil end
         if not KK.Tied then return end
         KK.Tied, KK.TiedTo = false, nil
         unlockHum()
-        if not myRoot then return end
-        if canWrite() then doUntie(myRoot) else KK.PendingUntie = myRoot end
+        if myRoot then doUntie(myRoot) end
     end
-    rs.Heartbeat:Connect(function()   -- a capped untie goes out as soon as the gap allows
-        local pr = KK.PendingUntie
-        if pr and not KK.Tied and canWrite() then
-            if pr.Parent and pr == getRoot(STAND) then doUntie(pr) else KK.PendingUntie = nil end
-        end
-    end)
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
-        -- NEVER tie to an ANCHORED part (a knocked DH body's root is anchored). Untie once, not per call.
-        if part:IsA("BasePart") and part.Anchored then
+        -- NEVER tie to an ANCHORED part (a knocked DH body's root is anchored) or one that's left the world
+        -- (a ref to a removed part = dangling replication root = the send error). Untie once, not per call.
+        if (part:IsA("BasePart") and part.Anchored) or not part:IsDescendantOf(workspace) then
             if KK.Tied then untie(myRoot) end
             return
-        end
-        -- untie still waiting to go out + re-tie to the SAME part: the server never saw the untie, so just
-        -- cancel it (no write at all)
-        if not KK.Tied and KK.PendingUntie == myRoot and KK.LastPart == part and KK.TieRoot == myRoot then
-            KK.PendingUntie, KK.Tied, KK.TiedTo = nil, true, part
         end
         local fresh = not KK.Tied or KK.TiedTo ~= part or KK.TieRoot ~= myRoot
         if (fresh or os.clock() - KK.WriteAt >= TIE_REFRESH) and canWrite() then
             if KK.TiedTo ~= part then
                 Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name)
+                -- untie the moment the tied part leaves the world (target died / reset / left / corpse
+                -- cleaned up), in the same frame, before the next physics send - not when a loop notices
+                if KK.TieWatch then KK.TieWatch:Disconnect() end
+                KK.TieWatch = part.AncestryChanged:Connect(function()
+                    if KK.TiedTo == part and not part:IsDescendantOf(workspace) then untie(KK.TieRoot) end
+                end)
             end
-            KK.PendingUntie = nil
             writeRef(myRoot, part)
-            KK.Tied, KK.TiedTo, KK.TieRoot, KK.LastPart = true, part, myRoot, part
+            KK.Tied, KK.TiedTo, KK.TieRoot = true, part, myRoot
         end
         -- inside the gap the write is skipped; the caller's CFrame still glues us and the next call retries
         stillR(myRoot)
