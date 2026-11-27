@@ -10,10 +10,11 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    MobileSafe    = 'auto',      -- 'auto' = on for phones/tablets | true | false. On = no hidden-property tie
-                                 -- (mobile executors can kick with "There was a problem sending data"). CFrame only.
-    StrafeRadius  = 90,          -- loop kill modes: far-strafe orbit radius around the target / their body
-    StrafeHeight  = 45,          -- loop kill modes: far-strafe height above them
+    MobileSafe    = false,       -- false = tie on everywhere (default) | true = no tie | 'auto' = off on phones/tablets
+                                 -- (on = old kick workaround; the real cause was likely the 1e29 void, now gone)
+    EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
+    EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
+    EvadeHop      = 0.12,        -- loop kill modes: seconds between random re-teleports
 }
 
 --==================================================================
@@ -647,9 +648,9 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- mobile-safe: forced by the setting, else auto = touch device with no keyboard
+-- mobile-safe: true = no tie, 'auto' = no tie on a touch device with no keyboard, else tie everywhere
 MobileSafe = S.MobileSafe == true
-if S.MobileSafe ~= true and S.MobileSafe ~= false then
+if S.MobileSafe == 'auto' then
     pcall(function()
         local u = game:GetService("UserInputService")
         MobileSafe = u.TouchEnabled and not u.KeyboardEnabled
@@ -1088,11 +1089,13 @@ end
 KnifeActive = false
 do
     local KK = { Standoff = 1.5, Taps = 3, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
-        Safe = false, Center = nil }   -- Safe = loop modes: every hide is the FAR STRAFE below
-    -- FAR STRAFE (loop modes, replaces the old 1e29 "Safe Mode" void that kicked mobile executors with
-    -- "There was a problem sending data"): circle the target - or where they died - Radius studs out and
-    -- Height up, moving every frame, plain CFrame (no tie). Too far to melee, a moving target for guns.
-    local STRAFE = { Radius = tonumber(S.StrafeRadius) or 90, Height = tonumber(S.StrafeHeight) or 45, Speed = 2.5 }
+        Safe = false, HopPos = nil, HopAt = 0 }   -- Safe = loop modes: every hide is the VOID EVADE below
+    -- VOID EVADE (Revenant's default post-kill evade; replaces the old 1e29 "Safe Mode" void that kicked
+    -- mobile executors with "There was a problem sending data"): teleport WAY up (Height + up to Jitter)
+    -- and re-roll a random spot anywhere in +-Range on X/Z every Hop seconds. Plain CFrame, no tie, normal
+    -- float range. Nobody can reach it, and the fast long hops can't be tracked or led.
+    local EVADE = { Height = math.floor(tonumber(S.EvadeHeight) or 15000), Jitter = 3000,
+        Range = math.floor(tonumber(S.EvadeRange) or 60000), Hop = tonumber(S.EvadeHop) or 0.12 }
 
     -- TIE (Revenant PR.tie, "dh" method): PhysicsRepRootRef only takes an InstanceRef; an Instance put in an
     -- attribute comes back as one. Untie = a handle to OUR OWN root (nil is rejected). Never tie to an
@@ -1156,23 +1159,22 @@ do
     local function shielded(plr) return plr.Character ~= nil and plr.Character:FindFirstChildOfClass("ForceField") ~= nil end
 
     -- where the stand waits while the target can't be hurt (dead / respawning / spawn shield / reloading).
-    -- Loop modes = FAR STRAFE: untie every frame (a live tie would replicate us onto the target, not the
-    -- strafe spot), orbit their live root (or their last known spot while they're gone), and only leave
-    -- the orbit to strike. Once modes = the plain under-map VOID spot.
-    local function strafeCF(center)
-        local t = os.clock()
-        local a = t * STRAFE.Speed
-        local rad = STRAFE.Radius * (1 + 0.25 * math.sin(t * 1.7))          -- breathe in/out, no fixed ring
-        local pos = center + Vector3.new(math.cos(a) * rad, STRAFE.Height + 8 * math.sin(t * 2.3), math.sin(a) * rad)
-        return CFrame.lookAt(pos, Vector3.new(center.X, pos.Y, center.Z))
-    end
+    -- Loop modes = VOID EVADE: untie every frame (a live tie would replicate us onto the target, not the
+    -- evade spot), keep FallenPartsDestroyHeight NaN (re-asserted if the game resets it), hop, and only
+    -- leave to strike. Once modes = the plain under-map VOID spot.
     local function hide(r, plr)
         untie(r)
         if KK.Safe then
-            local tRoot = plr and getRoot(plr)
-            if tRoot then KK.Center = tRoot.Position end
-            KK.Center = KK.Center or r.Position
-            r.CFrame = strafeCF(KK.Center)
+            if workspace.FallenPartsDestroyHeight == workspace.FallenPartsDestroyHeight then
+                pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
+            end
+            local now = os.clock()
+            if not KK.HopPos or now >= KK.HopAt then
+                KK.HopPos = Vector3.new(math.random(-EVADE.Range, EVADE.Range),
+                    EVADE.Height + math.random(0, EVADE.Jitter), math.random(-EVADE.Range, EVADE.Range))
+                KK.HopAt = now + EVADE.Hop
+            end
+            r.CFrame = CFrame.new(KK.HopPos)
         else
             r.CFrame = VOID
         end
@@ -1220,7 +1222,7 @@ do
             if sawAlive and not alive and Dead(plr).Value == true then result = "dead" break end
             if r then
                 if not alive or shielded(plr) then
-                    hide(r, plr)                         -- not killable yet: void (once) / far strafe (loop)
+                    hide(r, plr)                         -- not killable yet: void (once) / void evade (loop)
                 else
                     sawAlive = true
                     local k = heldKnife()
@@ -1463,7 +1465,7 @@ do
                     FL.EmptySince, FL.LastReload = nil, 0
                     Busy = true
                 elseif not alive or shielded(plr) then
-                    holdFire(true); hide(r, plr)         -- not killable yet: void / far strafe, mag topped up
+                    holdFire(true); hide(r, plr)         -- not killable yet: void / void evade, mag topped up
                     topUp(f, hum)
                 else
                     sawAlive = true
@@ -1554,7 +1556,7 @@ do
             local r, tRoot, tHum = getRoot(STAND), getRoot(plr), getHumanoid(plr)
             if r then
                 if not (tRoot and tHum and tHum.Health > 0) or shielded(plr) then
-                    hide(r, plr)                              -- not hittable yet: void (once) / far strafe (loop)
+                    hide(r, plr)                              -- not hittable yet: void (once) / void evade (loop)
                 else
                     local f = fists()
                     NK.Surface = tRoot.Position
@@ -1587,7 +1589,7 @@ do
         -- KK.Run = the run that owns the shared state; a run replaced by a newer knife/flame command must
         -- not reset it on its way out (and must not save the newer run's NaN as the "old" fall height)
         if not KK.Run then KK.OldFall = workspace.FallenPartsDestroyHeight end
-        KK.Run, KK.Safe, KK.Center = gen, loop == true, nil
+        KK.Run, KK.Safe, KK.HopPos = gen, loop == true, nil
         pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)   -- chasing a void evader can't void-kill us
         local kills = 0
         local uid = plr.UserId
@@ -1618,7 +1620,7 @@ do
                         and (Dead(plr).Value == true or not getRoot(plr)
                             or (landedAt and KO(plr).Value == true and os.clock() - landedAt < 3)) do
                         local r = getRoot(STAND)
-                        if r then hide(r, plr) end   -- loop = far strafe around the body until they're back
+                        if r then hide(r, plr) end   -- loop = void evade until they're back
                         rs.Heartbeat:Wait()
                     end
                     -- we got knocked / died: wait until we're back up (anti-stomp resets us) before retrying
@@ -1637,7 +1639,7 @@ do
                             back = Players:GetPlayerByUserId(uid)
                         until gen ~= CmdGen or back
                         if back and gen == CmdGen then
-                            plr, TARGET, KK.Center = back, back, nil
+                            plr, TARGET = back, back
                             Report(name .. ": " .. back.Name .. " rejoined - back on them")
                             Stop()
                             Busy, noclip, blocking, KnifeActive = true, true, false, true
@@ -1649,7 +1651,7 @@ do
         end)
         if not ok then warn("[Stand] " .. name .. " error:", err) end
         if KK.Run == gen then
-            KK.Run, KK.Safe, KK.Center = nil, false, nil
+            KK.Run, KK.Safe, KK.HopPos = nil, false, nil
             FL.Aim = nil
             untie(getRoot(STAND))
             local oldFall = KK.OldFall or -10000
@@ -2091,4 +2093,4 @@ end
 --------------------------------------------------------------------
 -- START
 --------------------------------------------------------------------
-if STAND.Character then task.spawn(spawned, STAND.Character) else Summon() end        
+if STAND.Character then task.spawn(spawned, STAND.Character) else Summon() end
