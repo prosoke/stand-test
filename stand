@@ -5,9 +5,9 @@ getgenv().Settings = {
     AntiStomp    = true,        -- reset when knocked so the stand can't be stomped / grabbed / bagged
     Emote         = false,       -- start in emote mode ("emote on|off" toggles it live)
     EmoteId       = 137057022541237,   -- catalog emote to force (Passinho do Jamal - BEST OG)
-    AutoMask      = false,        -- buy + wear a mask on every spawn
+    AutoMask      = true,        -- buy + wear a mask on every spawn
     AutoArmor     = false,       -- rebuy armor when it drops ("armor on|off")
-    FPSCAP        = false,        -- true = cap the stand at 30 fps, a number = that cap, false = off
+    FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
     TieRefresh    = 1,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
