@@ -10,8 +10,6 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieRefresh    = 1,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
-                                 -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
     EvadeHop      = 0.12,        -- loop kill modes: seconds between random re-teleports
@@ -575,8 +573,8 @@ local S = getgenv().Settings or {}
 -- THE TIE (fixed, not a setting): Revenant's own PR.tie / PR.untie ("dh" method) - setscriptable +
 -- sethiddenproperty(PhysicsRepRootRef, freshly laundered handle). The old 'hidden' route (cached handles)
 -- is gone. No 'auto' / 'part' / 'off' / MobileSafe - old settings blocks that still carry them are ignored.
-TieMethod, TieWrite = 'ref', 'revenant'
-warn("[Stand] tie: rootref / revenant (send cap)")
+TieMethod, TieWrite = 'ref', 'revenant-exact'
+warn("[Stand] tie: rootref / revenant exact (send limiter)")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -668,6 +666,42 @@ do
         task.delay(4, function() Report("last step before the disconnect: " .. prev) end)
     end
     Crumb("idle")
+end
+
+-- SEND LIMITER (2026-11-28, "mass firing of remotes crashes the stand"): EVERY packet the stand's own
+-- loops make - MainEvent:FireServer, Tool:Activate/Deactivate (DH tools fire their remote on activate),
+-- EquipTool (a tool reparent replicates) - goes through CanSend(key, gap):
+--   * per-key gap: that kind of send at most once per `gap` seconds (tool 0.1, stomp 0.2, equip 0.3, ...)
+--   * one shared budget for ALL of them: SEND_RATE sends/s sustained, SEND_BURST at once. Anything over
+--     is DROPPED (the loops just try again next frame), so no code path can flood the connection.
+-- One-shot sends (crew, drop, reset, promo code, chat) don't loop and skip the limiter.
+SEND_RATE, SEND_BURST = 15, 8
+do
+    local tokens, at, last = SEND_BURST, os.clock(), {}
+    function CanSend(key, gap)
+        local now = os.clock()
+        if key and gap and now - (last[key] or -1e9) < gap then return false end
+        tokens = math.min(SEND_BURST, tokens + (now - at) * SEND_RATE)
+        at = now
+        if tokens < 1 then return false end
+        tokens = tokens - 1
+        if key then last[key] = now end
+        return true
+    end
+end
+-- MainEvent:FireServer through the limiter. Returns true if it was sent.
+function FireCapped(key, gap, ...)
+    if not CanSend(key, gap) then return false end
+    local args = table.pack(...)
+    pcall(function() MainEvent:FireServer(table.unpack(args, 1, args.n)) end)
+    return true
+end
+-- EquipTool through the limiter (a refused / reverted equip used to be retried EVERY frame = a tool
+-- reparent replicated every frame)
+function EquipCapped(hum, tool)
+    if not (hum and tool) or tool.Parent == STAND.Character then return end
+    if not CanSend("equip", 0.3) then return end
+    pcall(function() hum:EquipTool(tool) end)
 end
 
 -- say something in chat (TextChatService or legacy chat, whichever this server has)
@@ -929,15 +963,23 @@ do
             AE.Track, AE.Hum = track, hum
         end
         local track = AE.Track
-        for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
-            if tr ~= track then pcall(function() tr:Stop(0) end) end
+        -- animation Play/Stop/weight changes replicate: stop other tracks at most 10x/s and only set the
+        -- weight when (re)starting the emote (it used to AdjustWeight + Stop every frame)
+        local now = os.clock()
+        if now - (AE.LastStop or 0) >= 0.1 then
+            AE.LastStop = now
+            for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+                if tr ~= track then pcall(function() tr:Stop(0) end) end
+            end
         end
-        if not track.IsPlaying then pcall(function() track:Play(0.1) end) end
-        pcall(function()
-            track.Looped = true
-            track.Priority = Enum.AnimationPriority.Action4
-            track:AdjustWeight(1, 0.1)
-        end)
+        if not track.IsPlaying then
+            pcall(function()
+                track.Looped = true
+                track.Priority = Enum.AnimationPriority.Action4
+                track:Play(0.1)
+                track:AdjustWeight(1, 0.1)
+            end)
+        end
     end
     local wasOn = false
     rs.Heartbeat:Connect(function()
@@ -982,7 +1024,7 @@ function CarryTo(plr, dest)
     if KO(plr).Value ~= true then return false end
     Busy, follow, noclip = true, false, true
     pcall(function() getHumanoid(STAND):UnequipTools() end)
-    local t0, last = os.clock(), 0
+    local t0 = os.clock()
     while not isGrabbing(plr) do
         if os.clock() - t0 > 6 or gen ~= CmdGen or KO(plr).Value ~= true or Dead(plr).Value == true then
             Busy = false
@@ -993,10 +1035,7 @@ function CarryTo(plr, dest)
             r.CFrame = CFrame.new(torso.Position + Vector3.new(0, 3.5, 0))
             r.AssemblyLinearVelocity = Vector3.zero
         end
-        if os.clock() - last >= 0.3 then
-            last = os.clock()
-            pcall(function() MainEvent:FireServer("Grabbing", false) end)
-        end
+        FireCapped("grab", 0.3, "Grabbing", false)
         rs.Heartbeat:Wait()
     end
     local hold = os.clock()
@@ -1088,11 +1127,9 @@ end
 --------------------------------------------------------------------
 KnifeActive = false
 do
-    -- SEND CAP (2026-11-28, kick crumb = "tie -> <target>.HumanoidRootPart"): every Tool:Activate /
-    -- Deactivate and FireServer is a packet. The tied phase used to send ~360 knife events/s (3 taps a
-    -- frame), a flamethrower Activate every frame and a Stomp every 0.025s - the flood behind "There was
-    -- a problem sending data". Each is now capped (TapRate / NK.Rate / FL.FireRate / STOMP_RETRY).
-    local KK = { Standoff = 1.5, TapRate = 0.05, LastTap = 0, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
+    -- SEND LIMITER (2026-11-28): every Tool:Activate / Deactivate, EquipTool and FireServer here goes
+    -- through CanSend (per-kind gap + one shared SEND_RATE budget) - see SEND LIMITER near Report().
+    local KK = { Standoff = 1.5, TapRate = 0.1, LastTap = 0, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
         Safe = false, HopPos = nil, HopAt = 0 }   -- Safe = loop modes: every hide is the VOID EVADE below
     -- VOID EVADE (Revenant's default post-kill evade; replaces the old 1e29 "Safe Mode" void that kicked
     -- mobile executors with "There was a problem sending data"): teleport WAY up (Height + up to Jitter)
@@ -1101,139 +1138,83 @@ do
     local EVADE = { Height = math.floor(tonumber(S.EvadeHeight) or 15000), Jitter = 3000,
         Range = math.floor(tonumber(S.EvadeRange) or 60000), Hop = tonumber(S.EvadeHop) or 0.12 }
 
-    -- TIE (Revenant PR.tie, "dh" method): PhysicsRepRootRef only takes an InstanceRef; an Instance put in an
-    -- attribute comes back as one. Untie = a handle to OUR OWN root (nil is rejected). Never tie to an
-    -- anchored part (a knocked body's root is anchored - tying to it froze our replication).
-    -- WRITE ONCE: the old tie re-laundered a FRESH handle and re-wrote the property on every call - up to 3x a
-    -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
-    -- setscriptable. Now the property is only written when the tie target changes, re-asserted every
-    -- TieRefresh s while it stays the same (each write = Revenant's full write, fresh handle - see below).
-    local TIE_REFRESH = tonumber(S.TieRefresh) or 1
-    -- HARD WRITE CAP (2026-11-28): at most one PhysicsRepRootRef write (tie OR untie) per WRITE_GAP seconds,
-    -- whatever calls tie()/untie(). Anything that flickers - an anchored root, a desync target that reads
-    -- sane / broken on alternate frames - used to untie + re-tie every frame (untie resets the attempt gate)
-    -- = the write flood behind "There was a problem sending data". Now the worst case is 1/WRITE_GAP writes/s.
-    -- A skipped untie is kept pending and written as soon as the gap allows (unless we re-tied meanwhile).
-    local WRITE_GAP = 0.25
-    -- REVENANT TIE (2026-11-28, user): the write itself is now Revenant's PR.refHandle / PR.tie("dh") /
-    -- PR.untie, line for line. The old 'hidden' route CACHED one laundered handle per part, but every launder
-    -- goes through the SAME holder attribute - laundering the untie (own root) or a new target overwrote the
-    -- attribute an older cached handle came from, so a later write could ship a stale InstanceRef = the
-    -- suspected "There was a problem sending data" kick. Revenant launders FRESH right before every write.
-    -- The write-rate caps above/below stay (Revenant's own every-frame writes were the other kick trigger).
-    local holder = Instance.new("Folder")   -- Revenant PR.refDummy: unparented holder for the launder attribute
-    local function refHandle(part)          -- Revenant PR.refHandle
-        if not part then return nil end
+    -- TIE = Revenant's NORMAL KILL tie, EXACT (2026-11-28, user): PR.refHandle / PR.tie ("dh") / PR.untie /
+    -- PR.clear copied line for line from Revenant.lua (2275-2363). No write caps, no refresh timer, no
+    -- handle cache, no AncestryChanged watcher, no sanity guard inside the tie - the callers re-pin exactly
+    -- like Revenant's Normal Kill: Stepped (pre-physics) + Heartbeat + a deferred re-pin each frame.
+    --   tie(myRoot, part) = setscriptable + FRESH attribute-laundered handle -> PhysicsRepRootRef, zero momentum
+    --                       twice, lock the humanoid (no fall/trip, PlatformStand). Anchored part = untie.
+    --   untie(myRoot)     = Revenant release(): if tied -> PR.clear (unlock humanoid + PR.untie)
+    --   revUntie(myRoot)  = PR.untie: PhysicsRepRootPart nil + handle to OUR OWN root (nil is rejected)
+    local holder = Instance.new("Folder")   -- PR.refDummy: unparented holder for the launder attribute
+    local function refHandle(part)          -- PR.refHandle
         local ok = pcall(function() holder:SetAttribute("r", part) end)
         if not ok then return nil end       -- this build doesn't allow Instance attributes
         local v = holder:GetAttribute("r")
         if v ~= nil and tostring(v) ~= "nil" then return v end
         return nil
     end
-    -- Revenant PR.tie "dh": setscriptable + freshly laundered handle -> PhysicsRepRootRef, then zero momentum
-    local function revTie(myRoot, part)
-        if not (myRoot and part and sethiddenproperty) then return false end
-        pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
-        local h = refHandle(part)
-        local ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
-        pcall(function()
-            myRoot.AssemblyLinearVelocity = Vector3.zero
-            myRoot.AssemblyAngularVelocity = Vector3.zero
-        end)
-        return ok
+    local function stillR(r)                -- PR.Still
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.AssemblyAngularVelocity = Vector3.zero
     end
-    -- untie: PhysicsRepRootRef rejects nil, so point it at a fresh handle to OUR OWN root. (Revenant's untie
-    -- also writes the old PhysicsRepRootPart = nil - dropped: the kick-free 11-27 builds never touched it.)
-    local function revUntie(myRoot)
-        if not (myRoot and sethiddenproperty) then return false end
-        local h = refHandle(myRoot)
-        return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
-    end
-    -- the untie write itself (ref to our own root - nil is rejected), held back by the write cap
-    function flushUntie()
-        local r = KK.PendingUntie
-        if not r then return end
-        if KK.Tied or not r.Parent then KK.PendingUntie = nil return end   -- re-tied meanwhile / we respawned
-        if os.clock() - (KK.LastWrite or 0) < WRITE_GAP then return end
-        KK.PendingUntie = nil
-        KK.LastWrite = os.clock()
-        Crumb("untie (own-root handle, " .. TieWrite .. ")")
-        revUntie(r)
-    end
-    rs.Heartbeat:Connect(flushUntie)
-    local function untie(myRoot)
-        if KK.LockedHum then
-            local hum = KK.LockedHum
-            KK.LockedHum = nil
-            pcall(function()
-                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-                hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
-                hum.PlatformStand = false
-            end)
-        end
-        if KK.TieWatch then KK.TieWatch:Disconnect() KK.TieWatch = nil end
-        KK.TieAttemptTo, KK.TieAttemptRoot = nil, nil   -- a later re-tie to this same part writes at once
-        if not KK.Tied then return end
-        KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
-        if not myRoot then return end
-        KK.PendingUntie = myRoot
-        flushUntie()
-    end
-    local function tie(myRoot, part)
-        if not (myRoot and part) then return end
-        -- never tie to an anchored part or one that's left the world (a ref to a removed part is a
-        -- dangling replication root). Untie on the FIRST anchored frame: holding a tie through an anchor
-        -- (tried 2026-11-27 with a 0.3s hold) came back with "There was a problem sending data".
-        if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
-        if not SanePart(part) then InsaneNote(part) untie(myRoot) return end
-        local now = os.clock()
-        local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
-        -- WRITE GATE - throttled on the ATTEMPT, not on success. A genuinely new tie target writes at
-        -- once; after that, 'ref' re-writes at most once per TieRefresh s whether the last write
-        -- succeeded or FAILED. This is the lkill crash fix: a failed ref write left KK.Tied = false, so
-        -- `same` stayed false and the knock loop's Stepped+inline+deferred calls re-fired ~3x/frame
-        -- (~180/s) - the write storm that trips "There was a problem sending data" and kicks the stand.
-        -- Gating on KK.TieAttemptAt caps retries (and steady re-asserts) at ~1/TieRefresh.
-        local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
-        if (attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH) and now - (KK.LastWrite or 0) >= WRITE_GAP then
-            if not same then
-                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, " .. TieWrite .. ")")
-            end
-            KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
-            KK.LastWrite = now
-            local ok = revTie(myRoot, part)
-            -- diagnostics (local only, no network): say when the executor refuses the tie write. Max 1 per 5s.
-            if not ok and now - (KK.FailToast or 0) > 5 then
-                KK.FailToast = now
-                local why = not sethiddenproperty and "no sethiddenproperty" or "write rejected"
-                warn("[Stand] tie write FAILED: " .. why)
-                Report("tie write FAILED: " .. why)
-            end
-            if ok then
-                KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
-                if not same then
-                    -- untie the moment the tied part leaves the world (target died / reset / left),
-                    -- instead of waiting for the kill loop to notice
-                    if KK.TieWatch then KK.TieWatch:Disconnect() end
-                    KK.TieWatch = part.AncestryChanged:Connect(function()
-                        if KK.TiedTo == part and not part:IsDescendantOf(workspace) then
-                            untie(KK.TieRoot)
-                        end
-                    end)
-                end
-            end
-        end
+    local function lockHum(myRoot)          -- PR.lockHum
         local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
-        if hum then
-            if KK.LockedHum ~= hum then
-                pcall(function()
-                    hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-                    hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
-                end)
-                KK.LockedHum = hum
-            end
-            hum.PlatformStand = true
+        if not hum then return end
+        if KK.LockedHum ~= hum then
+            pcall(function()
+                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+                hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
+            end)
+            KK.LockedHum = hum
         end
+        hum.PlatformStand = true
+    end
+    local function unlockHum()              -- PR.unlockHum
+        local hum = KK.LockedHum
+        if not hum then return end
+        KK.LockedHum = nil
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+            hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
+            hum.PlatformStand = false
+        end)
+    end
+    local function revUntie(myRoot)         -- PR.untie
+        if not (sethiddenproperty and myRoot) then return end
+        pcall(function() sethiddenproperty(myRoot, "PhysicsRepRootPart", nil) end)
+        local h = refHandle(myRoot)
+        if h then pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h) end
+    end
+    local function untie(myRoot)            -- Revenant release(): `if PR.active then PR.clear(root) end`
+        if not KK.Tied then return end
+        KK.Tied, KK.TiedTo = false, nil     -- PR.clear: PR.active = nil
+        unlockHum()
+        if myRoot then
+            Crumb("untie (own-root handle, " .. TieWrite .. ")")
+            revUntie(myRoot)
+        end
+    end
+    local function tie(myRoot, part)        -- PR.tie, "dh" method
+        if not (myRoot and part) then return end
+        -- NEVER tie to an ANCHORED part (a knocked DH body's root is anchored; tying to it froze our replication)
+        if part:IsA("BasePart") and part.Anchored then
+            if KK.Tied then KK.Tied, KK.TiedTo = false, nil end
+            revUntie(myRoot)
+            return
+        end
+        if KK.TiedTo ~= part then
+            Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, " .. TieWrite .. ")")
+        end
+        KK.Tied, KK.TiedTo = true, part     -- PR.active = { root, part }
+        if sethiddenproperty then
+            pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
+            local h = refHandle(part)
+            if h then pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h) end
+        end
+        stillR(myRoot)
+        stillR(myRoot)
+        lockHum(myRoot)
     end
 
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
@@ -1283,11 +1264,11 @@ do
         return CFrame.lookAt(pos, pos + flat)
     end
     -- one light stab: press + release in the same frame (Revenant LightRelease = true, user-verified)
-    -- capped at one tap per KK.TapRate (20/s) - extra taps never landed faster, they only flooded the send
+    -- one tap per KK.TapRate (10/s) through the shared send limiter - extra taps never landed faster,
+    -- they only flooded the send
     local function tap(k)
-        local now = os.clock()
-        if now - KK.LastTap < KK.TapRate then return end
-        KK.LastTap = now
+        if not CanSend("tool", KK.TapRate) then return end
+        KK.LastTap = os.clock()
         pcall(function() k:Activate() end)
         pcall(function() k:Deactivate() end)
     end
@@ -1319,13 +1300,13 @@ do
                     if not k then
                         local b = packKnife()
                         if b then
-                            pcall(function() getHumanoid(STAND):EquipTool(b) end)
+                            EquipCapped(getHumanoid(STAND), b)
                         else
                             untie(r)
                             BuyItem("[Knife]", function() return packKnife() ~= nil or heldKnife() ~= nil end, 6)
                             Busy = true
                             local b2 = packKnife()
-                            if b2 then pcall(function() getHumanoid(STAND):EquipTool(b2) end) end
+                            if b2 then EquipCapped(getHumanoid(STAND), b2) end
                         end
                         k = heldKnife()
                     end
@@ -1354,7 +1335,7 @@ do
     -- startStomp, Weld): only starts on a body that's knocked AND not dead yet, and has NO short timer -
     -- it keeps stomping until it lands, they're up for 0.4s, or we get knocked (the old 6s cap gave up on
     -- a `kill` mid-stomp). STOMP_CAP is only a runaway guard.
-    local STOMP_UP, STOMP_RETRY, STOMP_CAP = 3.5, 0.1, 20   -- 10 Stomps/s (was 40/s; DH lands ~0.8s after the first anyway)
+    local STOMP_UP, STOMP_RETRY, STOMP_CAP = 3.5, 0.2, 20   -- 5 Stomps/s via the send limiter (DH lands ~0.8s after the first anyway)
     local function knockedBody(char)
         return char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("LowerTorso")
             or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart"))
@@ -1404,7 +1385,7 @@ do
                 tie(r, body)
                 r.CFrame = CFrame.new(body.Position + Vector3.new(0, STOMP_UP, 0))
                 still(r)
-                if now - last >= STOMP_RETRY then
+                if CanSend("stomp", STOMP_RETRY) then
                     last = now
                     local bp = STAND:FindFirstChild("Backpack")
                     if STAND.Character and bp then
@@ -1513,19 +1494,23 @@ do
         return v and tonumber(v.Value) or nil
     end
     local function tryReload(f, hum)
-        if f.Parent ~= STAND.Character then pcall(function() hum:EquipTool(f) end) end
+        EquipCapped(hum, f)
         if os.clock() - FL.LastReload < FL.ReloadEvery then return end
-        FL.LastReload = os.clock()
-        pcall(function() MainEvent:FireServer("Reload", f) end)
+        if FireCapped("reload", FL.ReloadEvery, "Reload", f) then FL.LastReload = os.clock() end
     end
     local function topUp(f, hum)
         local a, m = ammoOf(f)
         if a and m and a < m then tryReload(f, hum) end
     end
+    -- release the trigger ONCE (this runs every frame while hiding / buying / reloading - it used to send a
+    -- Deactivate every frame even when we weren't firing)
     local function holdFire(off)
         local f = STAND.Character and STAND.Character:FindFirstChild(FLAME)
         FL.Aim = nil
-        if f and off then pcall(function() f:Deactivate() end) end
+        if f and off and FL.Firing then
+            FL.Firing = false
+            pcall(function() f:Deactivate() end)
+        end
     end
 
     -- same contract as knifeDown: "ko", "dead" or nil
@@ -1585,15 +1570,15 @@ do
                         holdFire(true); hide(r, plr)
                         tryReload(f, hum)
                     else
-                        if f.Parent ~= STAND.Character then pcall(function() hum:EquipTool(f) end) end
+                        EquipCapped(hum, f)
                         local torso = plr.Character:FindFirstChild("UpperTorso") or tRoot
                         tie(r, tRoot)
                         r.CFrame = flameCF(r, torso.Position, f.Parent == STAND.Character and nozzleOf(f) or nil)
                         still(r)
                         if f.Parent == STAND.Character then
                             FL.Aim = torso
-                            if os.clock() - (FL.LastFire or 0) >= 0.05 then   -- 20/s, was every frame
-                                FL.LastFire = os.clock()
+                            if CanSend("tool", 0.1) then   -- 10/s via the send limiter (was every frame)
+                                FL.Firing = true
                                 pcall(function() f:Activate() end)
                             end
                         end
@@ -1614,7 +1599,7 @@ do
     -- Heartbeat handler. Noclip so the floor can't shove us. Shielded / dead = wait in the void.
     -- Returns when they're K.O / Dead, after timeout s, or on any new command; then pops back up top.
     --------------------------------------------------------------------
-    local NK = { Depth = 2.5, Rate = 0.05, Pin = false, PinRoot = nil, PinHum = nil, Surface = nil }
+    local NK = { Depth = 2.5, Rate = 0.1, Pin = false, PinRoot = nil, PinHum = nil, Surface = nil }
     local UP = CFrame.Angles(math.pi / 2, 0, 0)   -- LookVector straight up
     local function underCF(tRoot, tHum)
         local feet = tRoot.Position.Y - ((tonumber(tHum.HipHeight) or 2) + tRoot.Size.Y / 2)
@@ -1639,7 +1624,7 @@ do
         if bp then
             for _, t in ipairs(bp:GetChildren()) do
                 if t:IsA("Tool") and t.Name:lower():find("combat") then
-                    pcall(function() getHumanoid(STAND):EquipTool(t) end)
+                    EquipCapped(getHumanoid(STAND), t)
                     break
                 end
             end
@@ -1649,7 +1634,7 @@ do
 
     function KnockDown(plr, timeout)
         local gen = CmdGen
-        local t0, last = os.clock(), 0
+        local t0 = os.clock()
         NK.Pin, NK.Surface = false, nil
         local stConn = rs.Stepped:Connect(nkPin)   -- pre-physics re-tie: what physics simulates + replicates
         while gen == CmdGen and os.clock() - t0 < (timeout or 25) and plr.Parent do
@@ -1668,9 +1653,8 @@ do
                     NK.PinRoot, NK.PinHum, NK.Pin = tRoot, tHum, true
                     nkPin()
                     task.defer(nkPin)                         -- last word this frame
-                    if f and os.clock() - last >= NK.Rate then
-                        last = os.clock()
-                        pcall(function() f:Activate() end)    -- charge press (no release)
+                    if f and CanSend("tool", NK.Rate) then
+                        pcall(function() f:Activate() end)    -- charge press (no release), 10/s via the send limiter
                     end
                 end
             end
@@ -1820,7 +1804,7 @@ function Heal()
     local t0 = os.clock()
     repeat task.wait(0.1)
         local t = STAND.Character and STAND.Character:FindFirstChild("[Taco]")
-        if t then pcall(function() t:Activate() end) end
+        if t and CanSend("tool", 0.1) then pcall(function() t:Activate() end) end
     until not (STAND.Character and STAND.Character:FindFirstChild("[Taco]")) or os.clock() - t0 > 8
 end
 -- buy and wear a mask (hides the stand's name)
@@ -1874,7 +1858,10 @@ rs.Heartbeat:Connect(function()
         local slot = SLOTS[Pos]
         if Pos == "run" then slot = CFrame.new(math.random(-500, 500), 2, math.random(-500, 500))
         elseif Pos == "Alt" then slot = CFrame.new(math.random(-1000, 1000), -495, math.random(-1000, 1000)) end
-        pcall(function() getHumanoid(STAND):ChangeState(Enum.HumanoidStateType.Running) end)
+        pcall(function()   -- only when not already Running (was forced every frame)
+            local h = getHumanoid(STAND)
+            if h:GetState() ~= Enum.HumanoidStateType.Running then h:ChangeState(Enum.HumanoidStateType.Running) end
+        end)
         r.CFrame = oRoot.CFrame * (slot or SLOTS.Back)
         local oh = getHumanoid(OWNER)
         setAnim(oh ~= nil and oh.MoveDirection.Magnitude > 0.05)
@@ -1887,7 +1874,7 @@ rs.Heartbeat:Connect(function()
     if noclip == true then
         float.CFrame = r.CFrame * CFrame.new(0, -3.4, 0)
         for _, v in ipairs(STAND.Character:GetDescendants()) do
-            if v:IsA("BasePart") then v.CanCollide = false end
+            if v:IsA("BasePart") and v.CanCollide then v.CanCollide = false end
         end
     else
         float.CFrame = r.CFrame * CFrame.new(0, 30.4, 0)
@@ -1898,8 +1885,7 @@ end)
 local lastDrop = 0
 rs.Heartbeat:Connect(function()
     if autodrop == true and os.clock() - lastDrop > 1 then
-        lastDrop = os.clock()
-        pcall(function() MainEvent:FireServer("DropMoney", "10000") end)
+        if FireCapped("drop", 1, "DropMoney", "10000") then lastDrop = os.clock() end
     end
 end)
 
