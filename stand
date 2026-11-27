@@ -10,9 +10,7 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieFollow     = false,       -- true = also rootref-tie the stand to YOUR root while it follows you. OFF: with it
-                                 -- on, follow and lkill stopped reaching their target (2026-11-27)
-    TieRefresh    = 1,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+    TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
@@ -1138,7 +1136,7 @@ do
     -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
     -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
     -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
-    local TIE_REFRESH = tonumber(S.TieRefresh) or 1
+    local TIE_REFRESH = tonumber(S.TieRefresh) or 0.5
     local holder = Instance.new("Folder")
     local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)
@@ -1241,8 +1239,6 @@ do
             hum.PlatformStand = true
         end
     end
-
-    StandTie, StandUntie = tie, untie   -- the follow loop (outside this block) ties to the owner with these
 
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
     local function isKnife(t) return t:IsA("Tool") and t.Name:lower():find("knife") ~= nil end
@@ -1364,10 +1360,7 @@ do
     -- Landed = victim Dead / SDeath / hp 0 / body gone or respawned, or OUR hp/armor jumped right after a
     -- stomp (DH heals the stomper the same frame it lands). Gives up if they're up for 0.4s, we get
     -- knocked, or after 6s.
-    -- STOMP_RETRY 0.15 (was 0.025 = 40 FireServer/s, which with the god block flooded the connection into
-    -- "There was a problem sending data"). DH lands a stomp ~0.8s after the first one anyway, so 0.15s
-    -- between re-sends costs nothing (~7/s).
-    local STOMP_UP, STOMP_RETRY = 3.5, 0.15
+    local STOMP_UP, STOMP_RETRY = 3.5, 0.025
     local function knockedBody(char)
         return char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("LowerTorso")
             or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart"))
@@ -1378,30 +1371,12 @@ do
         local ar = be and be:FindFirstChild("Armor")
         return hum and hum.Health or 0, ar and ar.Value or 0
     end
-    StompStat = nil   -- last stomp timing for the kill report: { took = first Stomp -> landed, by = signal }
     local function stompDown(plr, gen)
         local t0, last, upAt = os.clock(), 0, nil
         local vc = plr.Character
         local hp0, ar0 = myHpArmor()
         untie(getRoot(STAND))   -- clean slate: drop the knock loop's tie before re-tying to the torso
         local landed = false
-        local firstAt, hitBy = nil, nil
-        -- EVENT-DRIVEN LANDING: the victim's SDeath / Dead flip (or their humanoid dying) fires the instant it
-        -- replicates - before the next Heartbeat poll - and in loop modes we're in the void evade in that same
-        -- callback, not a frame later.
-        local conns = {}
-        local function hit(by)
-            if hitBy or gen ~= CmdGen then return end
-            hitBy = by
-            if KK.Safe then local r = getRoot(STAND) if r then hide(r, plr) end end
-        end
-        local be0 = vc and vc:FindFirstChild("BodyEffects")
-        for _, n in ipairs({ "SDeath", "Dead" }) do
-            local f = be0 and be0:FindFirstChild(n)
-            if f then conns[#conns + 1] = f.Changed:Connect(function(v) if v == true then hit(n) end end) end
-        end
-        local vh0 = vc and vc:FindFirstChildOfClass("Humanoid")
-        if vh0 then conns[#conns + 1] = vh0.Died:Connect(function() hit("died") end) end
         while gen == CmdGen and os.clock() - t0 < 6 do
             local now = os.clock()
             local hp, ar = myHpArmor()
@@ -1411,11 +1386,9 @@ do
             local be = vc and vc:FindFirstChild("BodyEffects")
             local sd = be and be:FindFirstChild("SDeath")
             local dd = be and be:FindFirstChild("Dead")
-            if hitBy or rewarded or not plr.Parent or not (vc and vc.Parent) or plr.Character ~= vc
+            if rewarded or not plr.Parent or not (vc and vc.Parent) or plr.Character ~= vc
                 or not vc:FindFirstChild("HumanoidRootPart") or (vh and vh.Health <= 0)
                 or (sd and sd.Value == true) or (dd and dd.Value == true) then
-                hitBy = hitBy or (rewarded and "reward") or (sd and sd.Value == true and "SDeath")
-                    or (dd and dd.Value == true and "Dead") or "body gone"
                 landed = true
                 break
             end
@@ -1436,14 +1409,11 @@ do
                         end
                     end
                     Crumb("stomp")
-                    firstAt = firstAt or now
                     pcall(function() MainEvent:FireServer("Stomp") end)
                 end
             end
             rs.Heartbeat:Wait()
         end
-        for _, c in ipairs(conns) do c:Disconnect() end
-        StompStat = landed and { took = firstAt and (os.clock() - firstAt) or 0, by = hitBy } or nil
         untie(getRoot(STAND))
         return landed
     end
@@ -1674,7 +1644,6 @@ do
         local gen = CmdGen
         local t0, last = os.clock(), 0
         NK.Pin, NK.Surface = false, nil
-        untie(getRoot(STAND))   -- clean slate: never carry a leftover tie (follow / last target) into a knock
         local stConn = rs.Stepped:Connect(nkPin)   -- pre-physics re-tie: what physics simulates + replicates
         while gen == CmdGen and os.clock() - t0 < (timeout or 25) and plr.Parent do
             rs.Heartbeat:Wait()
@@ -1715,7 +1684,6 @@ do
         local gen = CmdGen
         Stop()
         Busy, noclip, blocking, KnifeActive = true, true, false, true
-        untie(getRoot(STAND))   -- clean slate before the first tie to the target
         -- KK.Run = the run that owns the shared state; a run replaced by a newer knife/flame command must
         -- not reset it on its way out (and must not save the newer run's NaN as the "old" fall height)
         if not KK.Run then KK.OldFall = workspace.FallenPartsDestroyHeight end
@@ -1732,9 +1700,7 @@ do
                     if stompDown(plr, gen) then
                         landedAt = os.clock()
                         kills = kills + 1
-                        local st = StompStat
-                        Report(name .. ": killed " .. plr.Name .. (loop and (" (x" .. kills .. ")") or "")
-                            .. (st and string.format(" | stomp %.2fs (%s)", st.took, tostring(st.by)) or ""))
+                        Report(name .. ": killed " .. plr.Name .. (loop and (" (x" .. kills .. ")") or ""))
                     elseif gen == CmdGen then
                         Report(name .. ": knocked " .. plr.Name .. " but the stomp didn't land" .. (loop and " - retrying" or ""))
                     end
@@ -1973,25 +1939,11 @@ local function standReady()
     return STAND.Character and getRoot(STAND) and getHumanoid(STAND) and STAND.Character:FindFirstChild("BodyEffects")
 end
 
--- follow the owner in the Pos slot, keep noclip + the float pad under us.
--- TIE FOLLOW: while following in a normal slot the stand is also rootref-tied to the owner's root (same
--- tie() as the kills: hidden write, ~1 write/s, auto-untie if the owner's body leaves), so it replicates
--- glued to the owner with no lag. Random far slots (run / Alt) and vanish stay CFrame-only. FollowTied =
--- the tie is ours; once a kill / carry takes over (Busy) its own tie() replaces it, so we never untie theirs.
-local FollowTied = false
+-- follow the owner in the Pos slot, keep noclip + the float pad under us
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local r = getRoot(STAND)
     local oRoot = getRoot(OWNER)
-    local wantTie = S.TieFollow == true and follow == true and not Busy and oRoot ~= nil and not vanish
-        and Pos ~= "run" and Pos ~= "Alt"
-    if wantTie and StandTie then
-        StandTie(r, oRoot)
-        FollowTied = true
-    elseif FollowTied then
-        FollowTied = false
-        if not Busy and StandUntie then StandUntie(r) end
-    end
     if follow == true and not Busy and oRoot then
         local slot = SLOTS[Pos]
         if Pos == "run" then slot = CFrame.new(math.random(-500, 500), 2, math.random(-500, 500))
