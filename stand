@@ -10,6 +10,8 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
+    TieFollow     = false,       -- true = also rootref-tie the stand to YOUR root while it follows you. OFF: with it
+                                 -- on, follow and lkill stopped reaching their target (2026-11-27)
     TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
@@ -1373,12 +1375,30 @@ do
         local ar = be and be:FindFirstChild("Armor")
         return hum and hum.Health or 0, ar and ar.Value or 0
     end
+    StompStat = nil   -- last stomp timing for the kill report: { took = first Stomp -> landed, by = signal }
     local function stompDown(plr, gen)
         local t0, last, upAt = os.clock(), 0, nil
         local vc = plr.Character
         local hp0, ar0 = myHpArmor()
         untie(getRoot(STAND))   -- clean slate: drop the knock loop's tie before re-tying to the torso
         local landed = false
+        local firstAt, hitBy = nil, nil
+        -- EVENT-DRIVEN LANDING: the victim's SDeath / Dead flip (or their humanoid dying) fires the instant it
+        -- replicates - before the next Heartbeat poll - and in loop modes we're in the void evade in that same
+        -- callback, not a frame later.
+        local conns = {}
+        local function hit(by)
+            if hitBy or gen ~= CmdGen then return end
+            hitBy = by
+            if KK.Safe then local r = getRoot(STAND) if r then hide(r, plr) end end
+        end
+        local be0 = vc and vc:FindFirstChild("BodyEffects")
+        for _, n in ipairs({ "SDeath", "Dead" }) do
+            local f = be0 and be0:FindFirstChild(n)
+            if f then conns[#conns + 1] = f.Changed:Connect(function(v) if v == true then hit(n) end end) end
+        end
+        local vh0 = vc and vc:FindFirstChildOfClass("Humanoid")
+        if vh0 then conns[#conns + 1] = vh0.Died:Connect(function() hit("died") end) end
         while gen == CmdGen and os.clock() - t0 < 6 do
             local now = os.clock()
             local hp, ar = myHpArmor()
@@ -1388,9 +1408,11 @@ do
             local be = vc and vc:FindFirstChild("BodyEffects")
             local sd = be and be:FindFirstChild("SDeath")
             local dd = be and be:FindFirstChild("Dead")
-            if rewarded or not plr.Parent or not (vc and vc.Parent) or plr.Character ~= vc
+            if hitBy or rewarded or not plr.Parent or not (vc and vc.Parent) or plr.Character ~= vc
                 or not vc:FindFirstChild("HumanoidRootPart") or (vh and vh.Health <= 0)
                 or (sd and sd.Value == true) or (dd and dd.Value == true) then
+                hitBy = hitBy or (rewarded and "reward") or (sd and sd.Value == true and "SDeath")
+                    or (dd and dd.Value == true and "Dead") or "body gone"
                 landed = true
                 break
             end
@@ -1411,11 +1433,14 @@ do
                         end
                     end
                     Crumb("stomp")
+                    firstAt = firstAt or now
                     pcall(function() MainEvent:FireServer("Stomp") end)
                 end
             end
             rs.Heartbeat:Wait()
         end
+        for _, c in ipairs(conns) do c:Disconnect() end
+        StompStat = landed and { took = firstAt and (os.clock() - firstAt) or 0, by = hitBy } or nil
         untie(getRoot(STAND))
         return landed
     end
@@ -1646,6 +1671,7 @@ do
         local gen = CmdGen
         local t0, last = os.clock(), 0
         NK.Pin, NK.Surface = false, nil
+        untie(getRoot(STAND))   -- clean slate: never carry a leftover tie (follow / last target) into a knock
         local stConn = rs.Stepped:Connect(nkPin)   -- pre-physics re-tie: what physics simulates + replicates
         while gen == CmdGen and os.clock() - t0 < (timeout or 25) and plr.Parent do
             rs.Heartbeat:Wait()
@@ -1686,6 +1712,7 @@ do
         local gen = CmdGen
         Stop()
         Busy, noclip, blocking, KnifeActive = true, true, false, true
+        untie(getRoot(STAND))   -- clean slate before the first tie to the target
         -- KK.Run = the run that owns the shared state; a run replaced by a newer knife/flame command must
         -- not reset it on its way out (and must not save the newer run's NaN as the "old" fall height)
         if not KK.Run then KK.OldFall = workspace.FallenPartsDestroyHeight end
@@ -1702,7 +1729,9 @@ do
                     if stompDown(plr, gen) then
                         landedAt = os.clock()
                         kills = kills + 1
-                        Report(name .. ": killed " .. plr.Name .. (loop and (" (x" .. kills .. ")") or ""))
+                        local st = StompStat
+                        Report(name .. ": killed " .. plr.Name .. (loop and (" (x" .. kills .. ")") or "")
+                            .. (st and string.format(" | stomp %.2fs (%s)", st.took, tostring(st.by)) or ""))
                     elseif gen == CmdGen then
                         Report(name .. ": knocked " .. plr.Name .. " but the stomp didn't land" .. (loop and " - retrying" or ""))
                     end
@@ -1951,7 +1980,8 @@ rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local r = getRoot(STAND)
     local oRoot = getRoot(OWNER)
-    local wantTie = follow == true and not Busy and oRoot ~= nil and not vanish and Pos ~= "run" and Pos ~= "Alt"
+    local wantTie = S.TieFollow == true and follow == true and not Busy and oRoot ~= nil and not vanish
+        and Pos ~= "run" and Pos ~= "Alt"
     if wantTie and StandTie then
         StandTie(r, oRoot)
         FollowTied = true
@@ -2013,18 +2043,54 @@ rs.Heartbeat:Connect(function()
     end)
 end)
 
--- BLOCK while idle (DH can't attack while blocking, so it's released the moment anything starts)
+-- GOD BLOCK (Revenant's God Block row = Ultra Instinct, Revenant.lua ~8264): no more always-on block (it
+-- locked the stand in the block pose over the follow hover/fly anim). Every character in workspace.Players
+-- gets a watcher on BodyEffects.Attacking; the moment it turns ON within GodBlock.Range studs of the stand,
+-- hold "Block" true every frame until that swing ends, then let go. Only while idle (`blocking` and not
+-- Busy - DH can't attack while blocking) and not knocked. The owner's own swings are ignored.
+GodBlock = { Range = 10, Holding = 0 }
+do
+    local function canBlock()
+        return blocking == true and not Busy and STAND.Character ~= nil and KO(STAND).Value ~= true
+    end
+    local function watch(char)
+        task.spawn(function()
+            local be = char:WaitForChild("BodyEffects", 5)
+            local attacking = be and be:WaitForChild("Attacking", 5)
+            if not attacking then return end
+            attacking.Changed:Connect(function()
+                if not attacking.Value or not canBlock() then return end
+                if char == STAND.Character or (OWNER and char == OWNER.Character) then return end
+                local myRoot, hrp = getRoot(STAND), char:FindFirstChild("HumanoidRootPart")
+                if not (myRoot and hrp) or (hrp.Position - myRoot.Position).Magnitude > GodBlock.Range then return end
+                GodBlock.Holding = GodBlock.Holding + 1
+                repeat
+                    pcall(function() MainEvent:FireServer("Block", true) end)
+                    task.wait()
+                until not attacking.Value or not attacking.Parent or not canBlock()
+                GodBlock.Holding = GodBlock.Holding - 1
+                if GodBlock.Holding <= 0 then   -- the last attacker stopped: let go
+                    GodBlock.Holding = 0
+                    pcall(function() MainEvent:FireServer("Block", false) end)
+                end
+            end)
+        end)
+    end
+    task.spawn(function()
+        local wp = workspace:WaitForChild("Players", 15)
+        if not wp then warn("[Stand] god block: workspace.Players not found") return end
+        for _, c in ipairs(wp:GetChildren()) do watch(c) end
+        wp.ChildAdded:Connect(watch)
+    end)
+end
+
 -- ANTI-STOMP: reset when knocked, or at <=80 hp while idle, so the stand can't be stomped / grabbed
 local lastBlock, lastReset = 0, 0
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local be = STAND.Character.BodyEffects
-    local wantBlock = blocking == true and not Busy and KO(STAND).Value ~= true
-    local isBlocking = be:FindFirstChild("Block") ~= nil
-    if wantBlock and not isBlocking and os.clock() - lastBlock > 0.25 then
-        lastBlock = os.clock()
-        pcall(function() MainEvent:FireServer("Block", true) end)
-    elseif not wantBlock and isBlocking and os.clock() - lastBlock > 0.1 then
+    -- safety release: a block nobody is holding for (left over, or Busy started) is let go at once
+    if be:FindFirstChild("Block") ~= nil and GodBlock.Holding == 0 and os.clock() - lastBlock > 0.1 then
         lastBlock = os.clock()
         pcall(function() MainEvent:FireServer("Block", false) end)
     end
