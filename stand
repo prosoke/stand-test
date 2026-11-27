@@ -1364,7 +1364,10 @@ do
     -- Landed = victim Dead / SDeath / hp 0 / body gone or respawned, or OUR hp/armor jumped right after a
     -- stomp (DH heals the stomper the same frame it lands). Gives up if they're up for 0.4s, we get
     -- knocked, or after 6s.
-    local STOMP_UP, STOMP_RETRY = 3.5, 0.025
+    -- STOMP_RETRY 0.15 (was 0.025 = 40 FireServer/s, which with the god block flooded the connection into
+    -- "There was a problem sending data"). DH lands a stomp ~0.8s after the first one anyway, so 0.15s
+    -- between re-sends costs nothing (~7/s).
+    local STOMP_UP, STOMP_RETRY = 3.5, 0.15
     local function knockedBody(char)
         return char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("LowerTorso")
             or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart"))
@@ -2048,7 +2051,10 @@ end)
 -- gets a watcher on BodyEffects.Attacking; the moment it turns ON within GodBlock.Range studs of the stand,
 -- hold "Block" true every frame until that swing ends, then let go. Only while idle (`blocking` and not
 -- Busy - DH can't attack while blocking) and not knocked. The owner's own swings are ignored.
-GodBlock = { Range = 10, Holding = 0 }
+-- THROTTLED (2026-11-27): Revenant re-fired "Block" true every frame while held (~60/s) - with the stomp
+-- spam that flooded the stand's connection. Now one send starts the block and it's only re-sent every
+-- GodBlock.Every s if DH dropped it (no "Block" child on our BodyEffects); one shared timer for all attackers.
+GodBlock = { Range = 10, Holding = 0, Every = 0.3, LastFire = 0 }
 do
     local function canBlock()
         return blocking == true and not Busy and STAND.Character ~= nil and KO(STAND).Value ~= true
@@ -2065,7 +2071,12 @@ do
                 if not (myRoot and hrp) or (hrp.Position - myRoot.Position).Magnitude > GodBlock.Range then return end
                 GodBlock.Holding = GodBlock.Holding + 1
                 repeat
-                    pcall(function() MainEvent:FireServer("Block", true) end)
+                    local myBE = STAND.Character and STAND.Character:FindFirstChild("BodyEffects")
+                    local held = myBE and myBE:FindFirstChild("Block") ~= nil
+                    if not held and os.clock() - GodBlock.LastFire >= GodBlock.Every then
+                        GodBlock.LastFire = os.clock()
+                        pcall(function() MainEvent:FireServer("Block", true) end)
+                    end
                     task.wait()
                 until not attacking.Value or not attacking.Parent or not canBlock()
                 GodBlock.Holding = GodBlock.Holding - 1
@@ -2090,7 +2101,7 @@ rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local be = STAND.Character.BodyEffects
     -- safety release: a block nobody is holding for (left over, or Busy started) is let go at once
-    if be:FindFirstChild("Block") ~= nil and GodBlock.Holding == 0 and os.clock() - lastBlock > 0.1 then
+    if be:FindFirstChild("Block") ~= nil and GodBlock.Holding == 0 and os.clock() - lastBlock > 0.5 then
         lastBlock = os.clock()
         pcall(function() MainEvent:FireServer("Block", false) end)
     end
