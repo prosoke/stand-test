@@ -19,27 +19,10 @@ getgenv().Settings = {
 
 --==================================================================
 -- 2. SHARED (loaded on BOTH accounts)
---   * PLACES   - tp / drop spots (bot uses the CFrames, panel lists the names)
 --   * COMMANDS - every command + description (bot handler, panel autocomplete, help)
 --   * IsOwnerName - matches the owner by the configured name (owner chat commands)
 --==================================================================
-local PLACES = {
-    base=CFrame.new(-797,-39,-886), reset=CFrame.new(-475,24,-647), gun=CFrame.new(-162,-18,-297),
-    bank=CFrame.new(-445,39,-284), club=CFrame.new(-264,-6,-379), casino=CFrame.new(-1001,80,-230),
-    mil=CFrame.new(36,50,-832), school=CFrame.new(-586,68,326), subway=CFrame.new(646,47,-68),
-    sewer=CFrame.new(172,-41,156), armor=CFrame.new(408,48,-43), safe1=CFrame.new(0,15,213),
-    void=CFrame.new(-100,-100,-100),
-    -- extra spots (taken from the skido bot's tp list; names above keep their old coords)
-    rev=CFrame.new(-638.7,21.7,-135.1), db=CFrame.new(-1043.9,21.7,-271.7), ufo=CFrame.new(80.1,139,-660.8),
-    downhill=CFrame.new(-557.7,8,-734.8), food1=CFrame.new(-333.2,23.7,-297.6), fired=CFrame.new(-164.9,21.7,-126.4),
-    fitness=CFrame.new(-75,21.7,-593), firearmor=CFrame.new(98.3,22.7,-334.6), food2=CFrame.new(299.1,49.3,-612.8),
-    uphill=CFrame.new(482.1,48,-597.5), cage=CFrame.new(527.6,48,-106.5), church=CFrame.new(205.3,21.7,-87.1),
-    jail=CFrame.new(-330.2,21.7,-79.1), foodroof=CFrame.new(-322.1,80.4,-302.8), higharmor=CFrame.new(-932,-28.5,561.7),
-    skate=CFrame.new(-790.6,22,-495), park=CFrame.new(-260.3,22.1,-756.1), taco=CFrame.new(574,51,-478.6),
-    grave=CFrame.new(157.3,21.7,78.5), train=CFrame.new(-428.6,-21.3,111), rpg=CFrame.new(89.2,-26.8,-271.5),
-}
-
--- every command the stand's file listener understands. arg: "player" | "place" | "toggle" | "number" | "text" | nil
+-- every command the stand's file listener understands. arg: "player" | "toggle" | "number" | "text" | nil
 local COMMANDS = {
     { name="bring",    arg="player", desc="carry the target to you" },
     { name="knock",    arg="player", desc="knock the target (normal kill, no stomp)" },
@@ -55,8 +38,8 @@ local COMMANDS = {
     { name="summon",                 desc="tp the stand back to you" },
     { name="fix",                    desc="reset state and resummon" },
     { name="desummon",               desc="hide the stand" },
-    { name="tp",       arg="place",  desc="carry you to a place / player" },
-    { name="drop",     arg="place",  desc="drop who you're carrying there" },
+    { name="tp",       arg="player", desc="carry you to a player" },
+    { name="drop",     arg="player", desc="drop who you're carrying at a player" },
     { name="save",                   desc="pick you up when knocked" },
     { name="cashgun",               desc="buy the money gun" },
     { name="heal",                   desc="buy food and heal" },
@@ -97,7 +80,7 @@ end
 --==================================================================
 -- 3. OWNER PANEL (only built on the owner account)
 -- The execution guard below runs this instead of the stand when the account
--- running the file IS getgenv().Owner. Command bar + autocomplete, TP Places,
+-- running the file IS getgenv().Owner. Command bar + autocomplete,
 -- quick chips; it talks to the stand alt through stand_ctrl.txt (same executor).
 --==================================================================
 local function RunStandController()
@@ -169,7 +152,7 @@ local function RunStandController()
     end
 
     --------------------------------------------------------------------
-    -- STAND-PUBLISHED FILES (name, places)
+    -- STAND-PUBLISHED FILES (name)
     --------------------------------------------------------------------
     local function readSmall(path)
         if not (readfile and isfile) then return nil end
@@ -193,12 +176,6 @@ local function RunStandController()
     end
     local function getStandName() readStand() return standName end
     local function standAlive() readStand() return tick() - standBeat < 6 end
-    local function getPlaces()   -- the shared PLACES table (top of file)
-        local t = {}
-        for k in pairs(PLACES) do t[#t + 1] = k end
-        table.sort(t)
-        return t
-    end
 
     --------------------------------------------------------------------
     -- TARGET PICKING (owner side, for the quick chips / hotkeys)
@@ -271,7 +248,7 @@ local function RunStandController()
     round(frame, 12)
     local frameStroke = outline(frame, C.accent, 0.5)
 
-    -- header: title + online dot + TP button + minimize (drag the header to move)
+    -- header: title + online dot + minimize (drag the header to move)
     local header = new("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 }, frame)
     new("TextLabel", { Size = UDim2.new(0, 80, 1, 0), Position = UDim2.fromOffset(16, 0), BackgroundTransparency = 1,
         Text = "STAND", TextColor3 = C.accent, TextSize = 13, Font = Enum.Font.GothamBold,
@@ -282,11 +259,6 @@ local function RunStandController()
     local status = new("TextLabel", { Size = UDim2.new(1, -230, 1, 0), Position = UDim2.fromOffset(82, 0),
         BackgroundTransparency = 1, Text = "", TextColor3 = C.dim, TextSize = 12, Font = Enum.Font.Code,
         TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, header)
-    local tpBtn = new("TextButton", { Size = UDim2.fromOffset(84, 20), Position = UDim2.new(1, -124, 0.5, -10),
-        BackgroundColor3 = C.panel, BorderSizePixel = 0, Text = "TP Places", TextColor3 = C.accent,
-        TextSize = 12, Font = Enum.Font.GothamMedium, AutoButtonColor = false }, header)
-    round(tpBtn, 6)
-    local tpStroke = outline(tpBtn)
     local minBtn = new("TextButton", { Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, -34, 0, 0),
         BackgroundTransparency = 1, Text = "-", TextColor3 = C.dim, TextSize = 18, Font = Enum.Font.GothamBold,
         AutoButtonColor = false }, header)
@@ -367,7 +339,7 @@ local function RunStandController()
             -- still typing the command word
             for _, c in ipairs(COMMANDS) do
                 if c.name:sub(1, #lower) == lower then
-                    local argHint = c.arg == "player" and " <name>" or c.arg == "place" and " <place|name>"
+                    local argHint = c.arg == "player" and " <name>"
                         or c.arg == "toggle" and " on|off" or c.arg == "number" and " <n>" or c.arg == "text" and " <msg>" or ""
                     list[#list + 1] = { fill = c.name .. (c.arg and " " or ""), label = c.name .. argHint, desc = c.desc }
                 end
@@ -376,14 +348,7 @@ local function RunStandController()
         end
         local c = CMD_BY_NAME[cmd]
         if not c or rest:find("%s") then return list end
-        if c.arg == "player" or c.arg == "place" then
-            if c.arg == "place" then
-                for _, n in ipairs(getPlaces()) do
-                    if n:lower():sub(1, #rest) == rest then
-                        list[#list + 1] = { fill = cmd .. " " .. n, label = cmd .. " " .. n, desc = "place" }
-                    end
-                end
-            end
+        if c.arg == "player" then
             for _, p in ipairs(playerNames(rest)) do
                 list[#list + 1] = { fill = cmd .. " " .. p.Name, label = cmd .. " " .. p.Name,
                     desc = (p.DisplayName ~= p.Name) and ("@" .. p.DisplayName) or "player" }
@@ -456,45 +421,6 @@ local function RunStandController()
     sendBtn.MouseButton1Click:Connect(submit)
 
     --------------------------------------------------------------------
-    -- TP PLACES PANEL (click = "tp <place>")
-    --------------------------------------------------------------------
-    local tpPanel = new("ScrollingFrame", { Size = UDim2.fromOffset(180, 240), Position = UDim2.new(1, 10, 1, -240),
-        BackgroundColor3 = C.bg, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.accent,
-        Visible = false, ZIndex = 20, CanvasSize = UDim2.new() }, frame)
-    round(tpPanel, 10)
-    outline(tpPanel, C.accent, 0.45)
-    new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, tpPanel)
-    local function fillPlaces()
-        for _, ch in ipairs(tpPanel:GetChildren()) do
-            if ch:IsA("TextButton") then ch:Destroy() end
-        end
-        local names = getPlaces()
-        tpPanel.CanvasSize = UDim2.fromOffset(0, #names * 30)
-        for i, n in ipairs(names) do
-            local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 28), LayoutOrder = i, BackgroundColor3 = C.panelHi,
-                BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. n,
-                TextColor3 = C.text, TextSize = 13, Font = Enum.Font.GothamMedium,
-                TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 21 }, tpPanel)
-            b.MouseEnter:Connect(function() b.BackgroundTransparency = 0.3 end)
-            b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
-            b.MouseButton1Click:Connect(function()
-                tpPanel.Visible = false
-                tpStroke.Color, tpStroke.Transparency = C.line, 0.35
-                sendLine("tp " .. n)
-            end)
-        end
-    end
-    tpBtn.MouseButton1Click:Connect(function()
-        tpPanel.Visible = not tpPanel.Visible
-        if tpPanel.Visible then
-            fillPlaces()
-            tpStroke.Color, tpStroke.Transparency = C.accent, 0
-        else
-            tpStroke.Color, tpStroke.Transparency = C.line, 0.35
-        end
-    end)
-
-    --------------------------------------------------------------------
     -- MINIMIZE + DRAG (header)
     --------------------------------------------------------------------
     local minimized = false
@@ -502,8 +428,6 @@ local function RunStandController()
         minimized = on
         body.Visible = not on
         sugg.Visible = false
-        tpPanel.Visible = false
-        tpStroke.Color, tpStroke.Transparency = C.line, 0.35
         frame:TweenSize(UDim2.fromOffset(W, on and 28 or H), Enum.EasingDirection.Out, Enum.EasingStyle.Quart, 0.2, true)
         minBtn.Text = on and "+" or "-"
     end
@@ -648,12 +572,11 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- THE TIE (fixed, not a setting): PhysicsRepRootRef written with setscriptable + sethiddenproperty and the
--- attribute-laundered handle ('hidden'). Phone tietest 2026-11-27: the only route that really ties, no kick.
--- No 'auto' / 'part' / 'off' / MobileSafe any more - old settings blocks that still carry them are ignored
--- (they silently dropped phones to PhysicsRepRootPart / CFrame-only).
-TieMethod, TieWrite = 'ref', 'hidden'
-warn("[Stand] tie: rootref / hidden")
+-- THE TIE (fixed, not a setting): Revenant's own PR.tie / PR.untie ("dh" method) - setscriptable +
+-- sethiddenproperty(PhysicsRepRootRef, freshly laundered handle). The old 'hidden' route (cached handles)
+-- is gone. No 'auto' / 'part' / 'off' / MobileSafe - old settings blocks that still carry them are ignored.
+TieMethod, TieWrite = 'ref', 'revenant'
+warn("[Stand] tie: rootref / revenant")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1179,8 +1102,8 @@ do
     -- anchored part (a knocked body's root is anchored - tying to it froze our replication).
     -- WRITE ONCE: the old tie re-laundered a FRESH handle and re-wrote the property on every call - up to 3x a
     -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
-    -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
-    -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
+    -- setscriptable. Now the property is only written when the tie target changes, re-asserted every
+    -- TieRefresh s while it stays the same (each write = Revenant's full write, fresh handle - see below).
     local TIE_REFRESH = tonumber(S.TieRefresh) or 1
     -- HARD WRITE CAP (2026-11-28): at most one PhysicsRepRootRef write (tie OR untie) per WRITE_GAP seconds,
     -- whatever calls tie()/untie(). Anything that flickers - an anchored root, a desync target that reads
@@ -1188,29 +1111,38 @@ do
     -- = the write flood behind "There was a problem sending data". Now the worst case is 1/WRITE_GAP writes/s.
     -- A skipped untie is kept pending and written as soon as the gap allows (unless we re-tied meanwhile).
     local WRITE_GAP = 0.25
-    local holder = Instance.new("Folder")
-    local hcache = setmetatable({}, { __mode = "k" })
-    local function handle(part)
+    -- REVENANT TIE (2026-11-28, user): the write itself is now Revenant's PR.refHandle / PR.tie("dh") /
+    -- PR.untie, line for line. The old 'hidden' route CACHED one laundered handle per part, but every launder
+    -- goes through the SAME holder attribute - laundering the untie (own root) or a new target overwrote the
+    -- attribute an older cached handle came from, so a later write could ship a stale InstanceRef = the
+    -- suspected "There was a problem sending data" kick. Revenant launders FRESH right before every write.
+    -- The write-rate caps above/below stay (Revenant's own every-frame writes were the other kick trigger).
+    local holder = Instance.new("Folder")   -- Revenant PR.refDummy: unparented holder for the launder attribute
+    local function refHandle(part)          -- Revenant PR.refHandle
         if not part then return nil end
-        local c = hcache[part]
-        if c then return c end
-        if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
+        local ok = pcall(function() holder:SetAttribute("r", part) end)
+        if not ok then return nil end       -- this build doesn't allow Instance attributes
         local v = holder:GetAttribute("r")
-        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
+        if v ~= nil and tostring(v) ~= "nil" then return v end
         return nil
     end
-    local function scriptable(myRoot)
-        if KK.ScriptRoot == myRoot then return end
-        KK.ScriptRoot = myRoot
+    -- Revenant PR.tie "dh": setscriptable + freshly laundered handle -> PhysicsRepRootRef, then zero momentum
+    local function revTie(myRoot, part)
+        if not (myRoot and part and sethiddenproperty) then return false end
         pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
+        local h = refHandle(part)
+        local ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        pcall(function()
+            myRoot.AssemblyLinearVelocity = Vector3.zero
+            myRoot.AssemblyAngularVelocity = Vector3.zero
+        end)
+        return ok
     end
-    -- one PhysicsRepRootRef write: setscriptable (once per root) + sethiddenproperty with the
-    -- attribute-laundered handle - the only route that ties (PC + phone verified 2026-11-27)
-    local function writeRef(myRoot, part)
-        if not (myRoot and part) then return false end
-        scriptable(myRoot)
-        if not sethiddenproperty then return false end
-        local h = handle(part)
+    -- Revenant PR.untie: PhysicsRepRootRef rejects nil, so point it at a fresh handle to OUR OWN root
+    local function revUntie(myRoot)
+        if not (myRoot and sethiddenproperty) then return false end
+        pcall(function() sethiddenproperty(myRoot, "PhysicsRepRootPart", nil) end)
+        local h = refHandle(myRoot)
         return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
     -- the untie write itself (ref to our own root - nil is rejected), held back by the write cap
@@ -1222,7 +1154,7 @@ do
         KK.PendingUntie = nil
         KK.LastWrite = os.clock()
         Crumb("untie (own-root handle, " .. TieWrite .. ")")
-        writeRef(r, r)
+        revUntie(r)
     end
     rs.Heartbeat:Connect(flushUntie)
     local function untie(myRoot)
@@ -1265,30 +1197,13 @@ do
             end
             KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
             KK.LastWrite = now
-            local ok = writeRef(myRoot, part)
-            -- diagnostics (local only, no network): say when the executor refuses the tie write, so a
-            -- "no tie" can be told apart from "written but the game ignores it". Max one toast per 5s.
+            local ok = revTie(myRoot, part)
+            -- diagnostics (local only, no network): say when the executor refuses the tie write. Max 1 per 5s.
             if not ok and now - (KK.FailToast or 0) > 5 then
                 KK.FailToast = now
-                local why = not sethiddenproperty and "no sethiddenproperty" or (handle(part) == nil and "handle failed" or "write rejected")
+                local why = not sethiddenproperty and "no sethiddenproperty" or "write rejected"
                 warn("[Stand] tie write FAILED: " .. why)
                 Report("tie write FAILED: " .. why)
-            end
-            -- READBACK (local only, no network): right after a tie to a NEW target, read the property back so
-            -- "write accepted but the client never kept it" (executor) can be told from "client has it, the
-            -- game ignores it" (Roblox / DH change). Toast max once per 5s.
-            if ok and not same and now - (KK.ReadToast or 0) > 5 then
-                KK.ReadToast = now
-                local got = "no gethiddenproperty"
-                if gethiddenproperty then
-                    local okr, held = pcall(gethiddenproperty, myRoot, "PhysicsRepRootRef")
-                    if not okr then got = "read error"
-                    elseif held == nil or tostring(held) == "nil" then got = "EMPTY"
-                    else got = tostring(held) .. ((held == part) and " (= target)" or (held == myRoot) and " (= SELF)" or "") end
-                end
-                local msg = "tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " | readback: " .. got
-                warn("[Stand] " .. msg)
-                Report(msg)
             end
             if ok then
                 KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
@@ -1932,10 +1847,9 @@ function JoinPolice()
     Summon()
 end
 
--- "tp bank" / "tp john": a PLACES name, else a player's position
+-- "tp john": that player's position
 local function placeOrPlayer(arg)
     arg = tostring(arg or ""):lower()
-    if PLACES[arg] then return PLACES[arg] end
     local p = gplr(arg)
     local t = p and getTorso(p)
     return t and CFrame.new(t.Position) or nil
@@ -2152,7 +2066,7 @@ do
         -- commands whose 2nd word is NOT a player name
         if cmd == "tp" or cmd == "drop" then
             local cf = placeOrPlayer(arg)
-            if not cf then Report(cmd .. ": unknown place/player '" .. tostring(arg) .. "'") return end
+            if not cf then Report(cmd .. ": unknown player '" .. tostring(arg) .. "'") return end
             Report(cmd .. " -> " .. tostring(arg))
             if cmd == "tp" then TP(cf) else TPGrabbed(cf) end
             return
