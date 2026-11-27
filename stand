@@ -10,13 +10,13 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieMethod     = 'ref',       -- DEFAULT: Revenant "dh" rootref tie (laundered PhysicsRepRootRef) on every
-                                 -- platform. 'auto' = 'ref' on PC, 'part' on mobile | 'ref' = rootref only
-                                 -- (KICKS mobile executors: "There was a problem sending data") | 'part' =
-                                 -- PhysicsRepRootPart (what every mobile-safe tie writes) | 'off' = CFrame only
-    TieWrite      = 'hidden',    -- how the ref tie is written: 'hidden' = sethiddenproperty | 'engine' =
-                                 -- setscriptable + plain assignment (the game's own setter). Run
-                                 -- "tietest <name>" on the kicking device to see which one is safe there.
+    TieMethod     = 'ref',       -- DEFAULT: rootref tie (PhysicsRepRootRef) on every platform | 'auto' = 'ref'
+                                 -- on PC, 'part' on mobile | 'part' = old PhysicsRepRootPart | 'off' = CFrame only
+    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC, 'engine' on mobile.
+                                 -- 'hidden' = sethiddenproperty + attribute-laundered handle (PC-verified).
+                                 -- 'engine' = setscriptable + assign the RAW part, so Roblox's own setter builds
+                                 -- the replication ref (no hand-made handle that a phone executor can mangle
+                                 -- into "There was a problem sending data"). "tietest <name>" checks a device.
     TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
@@ -679,10 +679,13 @@ if S.MobileSafe == true then TieMethod = 'off' end   -- old setting name
 if TieMethod ~= 'ref' and TieMethod ~= 'part' and TieMethod ~= 'off' then
     TieMethod = IsMobile and 'part' or 'ref'
 end
-TieWrite = S.TieWrite == 'engine' and 'engine' or 'hidden'
+TieWrite = tostring(S.TieWrite or 'auto'):lower()
+if TieWrite ~= 'engine' and TieWrite ~= 'hidden' then
+    TieWrite = IsMobile and 'engine' or 'hidden'   -- phones: native setter, never a hand-laundered handle
+end
 warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite .. (IsMobile and " (mobile)" or ""))
-if IsMobile and TieMethod == 'ref' then
-    warn("[Stand] TieMethod 'ref' forced on mobile - this write is what kicks phones")
+if IsMobile and TieMethod == 'ref' and TieWrite == 'hidden' then
+    warn("[Stand] mobile + 'hidden' ref write - this is the combo that kicked phones; TieWrite 'engine' avoids it")
 end
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
@@ -1170,15 +1173,20 @@ do
     end
     -- one PhysicsRepRootRef write. 'hidden' = sethiddenproperty; 'engine' = setscriptable + plain assignment,
     -- i.e. the game's own setter does the conversion instead of the executor's hidden-property writer
-    local function writeRef(myRoot, h, route)
-        if not (myRoot and h) then return false end
+    -- takes the RAW part. 'engine' assigns that part straight through the game's own setter, so the engine
+    -- builds a valid InstanceRef itself (the old code assigned the laundered handle here too - a hand-made
+    -- ref is what a phone executor can serialize wrong -> "There was a problem sending data"). 'hidden'
+    -- stays exactly the PC-verified write: sethiddenproperty with the attribute-laundered handle.
+    local function writeRef(myRoot, part, route)
+        if not (myRoot and part) then return false end
         KK.Writes = (KK.Writes or 0) + 1
         scriptable(myRoot)
         if (route or TieWrite) == 'engine' then
-            return (pcall(function() myRoot.PhysicsRepRootRef = h end))
+            return (pcall(function() myRoot.PhysicsRepRootRef = part end))
         end
         if not sethiddenproperty then return false end
-        return (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        local h = handle(part)
+        return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
     local function untie(myRoot)
         if KK.LockedHum then
@@ -1200,7 +1208,7 @@ do
             if sethiddenproperty then pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", nil) end
             return
         end
-        writeRef(myRoot, handle(myRoot))
+        writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
@@ -1227,7 +1235,7 @@ do
                 -- classic tie (moonstand / skido bot): raw part into PhysicsRepRootPart (ignored post-rollout)
                 ok = pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", part)
             elseif TieMethod == 'ref' then
-                ok = writeRef(myRoot, handle(part))
+                ok = writeRef(myRoot, part)
             end
             if ok then
                 KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
@@ -1834,7 +1842,7 @@ do
                             if handle(tRoot) then okWrites = okWrites + 1 end
                         elseif i == 3 and writes == 0 then
                             writes = 1
-                            if writeRef(r, handle(r), 'hidden') then okWrites = 1 end
+                            if writeRef(r, r, 'hidden') then okWrites = 1 end
                         elseif i == 4 or i == 5 then
                             local w0 = KK.Writes or 0
                             tie(r, tRoot)                      -- the real tie(): writes once + every TieRefresh s
