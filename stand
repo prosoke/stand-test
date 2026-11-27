@@ -832,37 +832,75 @@ float.Parent = workspace
 -- SHOP: find a shop item by NAME PREFIX (prices change between updates) and buy it the verified
 -- way: 2 studs above the NPC head, click every 0.2s (every-frame clicks trip DH's buy lockout).
 --------------------------------------------------------------------
+-- Revenant's GunKill.ShopBuy fixes (2026-11-27, "sometimes doesn't buy the knife"):
+--  * find the item by NAME only - the old check also needed a Head + a direct ClickDetector, which are
+--    missing while the shop is streamed out (the stand waits 15000+ studs up in the void evade) = "not found"
+--  * position from the model pivot, ClickDetector searched recursively and re-fetched every click
+--  * stream the shop in first, HOLD the spot every frame for 0.25s before the first click (the server still
+--    has us at the old spot right after a teleport = out-of-range clicks), then click every 0.2s
+--  * can't afford it ("[Knife] - $159" vs DataFolder.Currency) = say so instead of trying forever
 function ShopItem(prefix)
     local ig = workspace:FindFirstChild("Ignored")
     local shop = ig and ig:FindFirstChild("Shop")
     if not shop then return nil end
     local p = prefix:lower()
     for _, m in ipairs(shop:GetChildren()) do
-        if m.Name:lower():sub(1, #p) == p and m:FindFirstChild("Head") and m:FindFirstChildWhichIsA("ClickDetector") then
-            return m
-        end
+        if m.Name:lower():sub(1, #p) == p then return m end
     end
     return nil
 end
+local function shopSpot(item)
+    local ok, cf = pcall(function() return item:GetPivot() end)
+    local pos = ok and cf and cf.Position
+    if not pos then local h = item:FindFirstChild("Head", true) pos = h and h.Position end
+    return pos and CFrame.new(pos + Vector3.new(0, 3, 0))
+end
+local BuyNote = {}   -- last toast per reason, so a failing buy can't spam the screen
+local function buyFail(key, msg)
+    if os.clock() - (BuyNote[key] or 0) < 5 then return end
+    BuyNote[key] = os.clock()
+    warn("[Stand] " .. msg)
+    Report(msg)
+end
 function BuyItem(prefix, done, timeout, clicks)
+    if not fireclickdetector then buyFail("fcd", "can't buy: executor has no fireclickdetector") return false end
     local item = ShopItem(prefix)
-    if not item then warn("[Stand] shop item not found: " .. prefix) return false end
+    if not item then buyFail(prefix, "shop item not found: " .. prefix) return false end
+    local ps = item.Name:match("%$([%d,]+)")
+    local price = ps and tonumber((ps:gsub(",", "")))
+    local df = STAND:FindFirstChild("DataFolder")
+    local cur = df and df:FindFirstChild("Currency")
+    local cash = cur and tonumber(cur.Value)
+    if price and cash and cash < price then
+        buyFail(prefix .. "$", "can't afford " .. prefix .. " ($" .. price .. ", have $" .. cash .. ")")
+        return false
+    end
+    local spot = shopSpot(item)
+    if not spot then buyFail(prefix .. "@", "shop item has no position: " .. prefix) return false end
     local gen, t0, n = CmdGen, os.clock(), 0
     local wasBusy = Busy
     Busy = true
+    pcall(function() STAND:RequestStreamAroundAsync(spot.Position, 2) end)
+    local firstClick, lastClick = os.clock() + 0.25, 0
     while os.clock() - t0 < (timeout or 6) and gen == CmdGen do
         local r = getRoot(STAND)
         if r then
-            r.CFrame = item.Head.CFrame + Vector3.new(0, 2, 0)
+            r.CFrame = spot
             r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-            pcall(function() fireclickdetector(item:FindFirstChildWhichIsA("ClickDetector")) end)
-            n = n + 1
+            local now = os.clock()
+            if now >= firstClick and now - lastClick >= 0.2 then
+                lastClick = now
+                local cd = item:FindFirstChildWhichIsA("ClickDetector", true)
+                if cd then pcall(fireclickdetector, cd) n = n + 1 end
+            end
         end
         if (done and done()) or (clicks and n >= clicks) then break end
-        task.wait(0.2)
+        task.wait()
     end
     Busy = wasBusy
-    return (done == nil) or (done() and true or false)
+    local ok = (done == nil) or (done() and true or false)
+    if not ok and gen == CmdGen then buyFail(prefix .. "!", "buy failed: " .. prefix .. " (" .. n .. " clicks)") end
+    return ok
 end
 
 --------------------------------------------------------------------
@@ -1186,6 +1224,14 @@ do
             end
             KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
             local ok = writeRef(myRoot, part)
+            -- diagnostics (local only, no network): say when the executor refuses the tie write, so a
+            -- "no tie" can be told apart from "written but the game ignores it". Max one toast per 5s.
+            if not ok and now - (KK.FailToast or 0) > 5 then
+                KK.FailToast = now
+                local why = not sethiddenproperty and "no sethiddenproperty" or (handle(part) == nil and "handle failed" or "write rejected")
+                warn("[Stand] tie write FAILED: " .. why)
+                Report("tie write FAILED: " .. why)
+            end
             if ok then
                 KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
                 if not same then
