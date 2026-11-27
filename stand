@@ -576,7 +576,7 @@ local S = getgenv().Settings or {}
 -- sethiddenproperty(PhysicsRepRootRef, freshly laundered handle). The old 'hidden' route (cached handles)
 -- is gone. No 'auto' / 'part' / 'off' / MobileSafe - old settings blocks that still carry them are ignored.
 TieMethod, TieWrite = 'ref', 'revenant'
-warn("[Stand] tie: rootref / revenant")
+warn("[Stand] tie: rootref / revenant (send cap)")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1080,15 +1080,19 @@ end
 --------------------------------------------------------------------
 -- KNIFE KILL (ported from Revenant's Knife Kill, "Knife Light" mode): buy / equip a knife, glue
 -- 1.5 studs on the target's BACK facing their way (PhysicsRepRootRef tie + CFrame on Heartbeat and
--- RenderStepped, no prediction), and light-tap the knife (Activate + Deactivate) up to 3x per frame
--- (Heartbeat / Stepped / RenderStepped) until they're K.O, then stomp until Dead.
+-- RenderStepped, no prediction), and light-tap the knife (Activate + Deactivate) at most 20x a second
+-- until they're K.O, then stomp until Dead.
 --   knife <name>      kill once, then back to the owner (30s knock cap)
 --   loopknife <name>  re-kill every respawn until "stop" / any new command
 -- ForceField (spawn shield) = wait in the void, never glued to someone we can't hurt.
 --------------------------------------------------------------------
 KnifeActive = false
 do
-    local KK = { Standoff = 1.5, Taps = 3, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
+    -- SEND CAP (2026-11-28, kick crumb = "tie -> <target>.HumanoidRootPart"): every Tool:Activate /
+    -- Deactivate and FireServer is a packet. The tied phase used to send ~360 knife events/s (3 taps a
+    -- frame), a flamethrower Activate every frame and a Stomp every 0.025s - the flood behind "There was
+    -- a problem sending data". Each is now capped (TapRate / NK.Rate / FL.FireRate / STOMP_RETRY).
+    local KK = { Standoff = 1.5, TapRate = 0.05, LastTap = 0, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
         Safe = false, HopPos = nil, HopAt = 0 }   -- Safe = loop modes: every hide is the VOID EVADE below
     -- VOID EVADE (Revenant's default post-kill evade; replaces the old 1e29 "Safe Mode" void that kicked
     -- mobile executors with "There was a problem sending data"): teleport WAY up (Height + up to Jitter)
@@ -1138,10 +1142,10 @@ do
         end)
         return ok
     end
-    -- Revenant PR.untie: PhysicsRepRootRef rejects nil, so point it at a fresh handle to OUR OWN root
+    -- untie: PhysicsRepRootRef rejects nil, so point it at a fresh handle to OUR OWN root. (Revenant's untie
+    -- also writes the old PhysicsRepRootPart = nil - dropped: the kick-free 11-27 builds never touched it.)
     local function revUntie(myRoot)
         if not (myRoot and sethiddenproperty) then return false end
-        pcall(function() sethiddenproperty(myRoot, "PhysicsRepRootPart", nil) end)
         local h = refHandle(myRoot)
         return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
@@ -1279,23 +1283,20 @@ do
         return CFrame.lookAt(pos, pos + flat)
     end
     -- one light stab: press + release in the same frame (Revenant LightRelease = true, user-verified)
+    -- capped at one tap per KK.TapRate (20/s) - extra taps never landed faster, they only flooded the send
     local function tap(k)
+        local now = os.clock()
+        if now - KK.LastTap < KK.TapRate then return end
+        KK.LastTap = now
         pcall(function() k:Activate() end)
         pcall(function() k:Deactivate() end)
-    end
-    local function extraTap(n)
-        if not KK.Pin or KK.Taps < n then return end
-        local k = KK.Knife
-        if k and k.Parent and k.Parent == STAND.Character then tap(k) end
     end
 
     -- knife until K.O. Returns "ko", "dead" (someone else killed them), or nil (cancelled / timed out)
     local function knifeDown(plr, gen, timeout)
         local t0, sawAlive, result = os.clock(), false, nil
         KK.Pin = false
-        local stConn = rs.Stepped:Connect(function() extraTap(2) end)
         local rsConn = rs.RenderStepped:Connect(function()
-            extraTap(3)
             if not KK.Pin then return end
             local tRoot, r = KK.PinRoot, getRoot(STAND)
             if tRoot and tRoot.Parent and r and SanePart(tRoot) then r.CFrame = attachCF(tRoot); still(r) end
@@ -1340,7 +1341,6 @@ do
             end
         end
         KK.Pin, KK.Knife, KK.PinRoot = false, nil, nil
-        stConn:Disconnect()
         rsConn:Disconnect()
         untie(getRoot(STAND))
         return result
@@ -1354,7 +1354,7 @@ do
     -- startStomp, Weld): only starts on a body that's knocked AND not dead yet, and has NO short timer -
     -- it keeps stomping until it lands, they're up for 0.4s, or we get knocked (the old 6s cap gave up on
     -- a `kill` mid-stomp). STOMP_CAP is only a runaway guard.
-    local STOMP_UP, STOMP_RETRY, STOMP_CAP = 3.5, 0.025, 20
+    local STOMP_UP, STOMP_RETRY, STOMP_CAP = 3.5, 0.1, 20   -- 10 Stomps/s (was 40/s; DH lands ~0.8s after the first anyway)
     local function knockedBody(char)
         return char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("LowerTorso")
             or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart"))
@@ -1592,7 +1592,10 @@ do
                         still(r)
                         if f.Parent == STAND.Character then
                             FL.Aim = torso
-                            pcall(function() f:Activate() end)
+                            if os.clock() - (FL.LastFire or 0) >= 0.05 then   -- 20/s, was every frame
+                                FL.LastFire = os.clock()
+                                pcall(function() f:Activate() end)
+                            end
                         end
                     end
                 end
@@ -1611,7 +1614,7 @@ do
     -- Heartbeat handler. Noclip so the floor can't shove us. Shielded / dead = wait in the void.
     -- Returns when they're K.O / Dead, after timeout s, or on any new command; then pops back up top.
     --------------------------------------------------------------------
-    local NK = { Depth = 2.5, Rate = 0.03, Pin = false, PinRoot = nil, PinHum = nil, Surface = nil }
+    local NK = { Depth = 2.5, Rate = 0.05, Pin = false, PinRoot = nil, PinHum = nil, Surface = nil }
     local UP = CFrame.Angles(math.pi / 2, 0, 0)   -- LookVector straight up
     local function underCF(tRoot, tHum)
         local feet = tRoot.Position.Y - ((tonumber(tHum.HipHeight) or 2) + tRoot.Size.Y / 2)
