@@ -2046,62 +2046,18 @@ rs.Heartbeat:Connect(function()
     end)
 end)
 
--- GOD BLOCK (Revenant's God Block row = Ultra Instinct, Revenant.lua ~8264): no more always-on block (it
--- locked the stand in the block pose over the follow hover/fly anim). Every character in workspace.Players
--- gets a watcher on BodyEffects.Attacking; the moment it turns ON within GodBlock.Range studs of the stand,
--- hold "Block" true every frame until that swing ends, then let go. Only while idle (`blocking` and not
--- Busy - DH can't attack while blocking) and not knocked. The owner's own swings are ignored.
--- THROTTLED (2026-11-27): Revenant re-fired "Block" true every frame while held (~60/s) - with the stomp
--- spam that flooded the stand's connection. Now one send starts the block and it's only re-sent every
--- GodBlock.Every s if DH dropped it (no "Block" child on our BodyEffects); one shared timer for all attackers.
-GodBlock = { Range = 10, Holding = 0, Every = 0.3, LastFire = 0 }
-do
-    local function canBlock()
-        return blocking == true and not Busy and STAND.Character ~= nil and KO(STAND).Value ~= true
-    end
-    local function watch(char)
-        task.spawn(function()
-            local be = char:WaitForChild("BodyEffects", 5)
-            local attacking = be and be:WaitForChild("Attacking", 5)
-            if not attacking then return end
-            attacking.Changed:Connect(function()
-                if not attacking.Value or not canBlock() then return end
-                if char == STAND.Character or (OWNER and char == OWNER.Character) then return end
-                local myRoot, hrp = getRoot(STAND), char:FindFirstChild("HumanoidRootPart")
-                if not (myRoot and hrp) or (hrp.Position - myRoot.Position).Magnitude > GodBlock.Range then return end
-                GodBlock.Holding = GodBlock.Holding + 1
-                repeat
-                    local myBE = STAND.Character and STAND.Character:FindFirstChild("BodyEffects")
-                    local held = myBE and myBE:FindFirstChild("Block") ~= nil
-                    if not held and os.clock() - GodBlock.LastFire >= GodBlock.Every then
-                        GodBlock.LastFire = os.clock()
-                        pcall(function() MainEvent:FireServer("Block", true) end)
-                    end
-                    task.wait()
-                until not attacking.Value or not attacking.Parent or not canBlock()
-                GodBlock.Holding = GodBlock.Holding - 1
-                if GodBlock.Holding <= 0 then   -- the last attacker stopped: let go
-                    GodBlock.Holding = 0
-                    pcall(function() MainEvent:FireServer("Block", false) end)
-                end
-            end)
-        end)
-    end
-    task.spawn(function()
-        local wp = workspace:WaitForChild("Players", 15)
-        if not wp then warn("[Stand] god block: workspace.Players not found") return end
-        for _, c in ipairs(wp:GetChildren()) do watch(c) end
-        wp.ChildAdded:Connect(watch)
-    end)
-end
-
+-- BLOCK while idle (DH can't attack while blocking, so it's released the moment anything starts)
 -- ANTI-STOMP: reset when knocked, or at <=80 hp while idle, so the stand can't be stomped / grabbed
 local lastBlock, lastReset = 0, 0
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local be = STAND.Character.BodyEffects
-    -- safety release: a block nobody is holding for (left over, or Busy started) is let go at once
-    if be:FindFirstChild("Block") ~= nil and GodBlock.Holding == 0 and os.clock() - lastBlock > 0.5 then
+    local wantBlock = blocking == true and not Busy and KO(STAND).Value ~= true
+    local isBlocking = be:FindFirstChild("Block") ~= nil
+    if wantBlock and not isBlocking and os.clock() - lastBlock > 0.25 then
+        lastBlock = os.clock()
+        pcall(function() MainEvent:FireServer("Block", true) end)
+    elseif not wantBlock and isBlocking and os.clock() - lastBlock > 0.1 then
         lastBlock = os.clock()
         pcall(function() MainEvent:FireServer("Block", false) end)
     end
