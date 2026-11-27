@@ -1255,6 +1255,22 @@ do
                 warn("[Stand] tie write FAILED: " .. why)
                 Report("tie write FAILED: " .. why)
             end
+            -- READBACK (local only, no network): right after a tie to a NEW target, read the property back so
+            -- "write accepted but the client never kept it" (executor) can be told from "client has it, the
+            -- game ignores it" (Roblox / DH change). Toast max once per 5s.
+            if ok and not same and now - (KK.ReadToast or 0) > 5 then
+                KK.ReadToast = now
+                local got = "no gethiddenproperty"
+                if gethiddenproperty then
+                    local okr, held = pcall(gethiddenproperty, myRoot, "PhysicsRepRootRef")
+                    if not okr then got = "read error"
+                    elseif held == nil or tostring(held) == "nil" then got = "EMPTY"
+                    else got = tostring(held) .. ((held == part) and " (= target)" or (held == myRoot) and " (= SELF)" or "") end
+                end
+                local msg = "tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " | readback: " .. got
+                warn("[Stand] " .. msg)
+                Report(msg)
+            end
             if ok then
                 KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
                 if not same then
