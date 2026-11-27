@@ -10,12 +10,14 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieMethod     = 'ref',       -- 'ref' = Revenant "dh" tie (laundered PhysicsRepRootRef) | 'part' = old
-                                 -- PhysicsRepRootPart (dead post-rollout) | 'off' = CFrame only
+    TieMethod     = 'ref',       -- DEFAULT: Revenant "dh" rootref tie (laundered PhysicsRepRootRef) on every
+                                 -- platform. 'auto' = 'ref' on PC, 'part' on mobile | 'ref' = rootref only
+                                 -- (KICKS mobile executors: "There was a problem sending data") | 'part' =
+                                 -- PhysicsRepRootPart (what every mobile-safe tie writes) | 'off' = CFrame only
     TieWrite      = 'hidden',    -- how the ref tie is written: 'hidden' = sethiddenproperty | 'engine' =
                                  -- setscriptable + plain assignment (the game's own setter). Run
                                  -- "tietest <name>" on the kicking device to see which one is safe there.
-    TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+    TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
@@ -654,12 +656,34 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- tie method 'ref' (default) / 'part' / 'off'; write route 'hidden' (default) / 'engine'
-TieMethod = S.TieMethod
+-- tie method 'auto' (default) / 'ref' / 'part' / 'off'; write route 'hidden' (default) / 'engine'.
+-- MOBILE: writing PhysicsRepRootRef kicks phone executors ("There was a problem sending data") - Revenant's
+-- tie kicks there too, while every tie script that runs fine on the phone (skido, AimPulse bots, moonlol,
+-- Olajuwan) only ever writes PhysicsRepRootPart. So 'auto' never touches the Ref on mobile.
+IsMobile = false
+do
+    local ok, mob = pcall(function()
+        local uis = game:GetService("UserInputService")
+        if uis.TouchEnabled and not uis.KeyboardEnabled then return true end
+        local name = identifyexecutor and tostring((identifyexecutor())) or ""
+        name = name:lower()
+        for _, k in ipairs({ "delta", "codex", "arceus", "hydrogen", "cryptic", "vegax", "evon", "android", "ios" }) do
+            if name:find(k, 1, true) then return true end
+        end
+        return false
+    end)
+    IsMobile = ok and mob == true
+end
+TieMethod = tostring(S.TieMethod or 'auto'):lower()
 if S.MobileSafe == true then TieMethod = 'off' end   -- old setting name
-if TieMethod ~= 'part' and TieMethod ~= 'off' then TieMethod = 'ref' end
+if TieMethod ~= 'ref' and TieMethod ~= 'part' and TieMethod ~= 'off' then
+    TieMethod = IsMobile and 'part' or 'ref'
+end
 TieWrite = S.TieWrite == 'engine' and 'engine' or 'hidden'
-warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite)
+warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite .. (IsMobile and " (mobile)" or ""))
+if IsMobile and TieMethod == 'ref' then
+    warn("[Stand] TieMethod 'ref' forced on mobile - this write is what kicks phones")
+end
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1166,6 +1190,8 @@ do
                 hum.PlatformStand = false
             end)
         end
+        if KK.TieWatch then KK.TieWatch:Disconnect() KK.TieWatch = nil end
+        KK.TieAttemptTo, KK.TieAttemptRoot = nil, nil   -- a later re-tie to this same part writes at once
         if not KK.Tied then return end
         KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
         if not myRoot then return end
@@ -1178,13 +1204,24 @@ do
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
-        if part.Anchored then untie(myRoot) return end
+        -- never tie to an anchored part or one that's left the world (a ref to a removed part is a
+        -- dangling replication root)
+        if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
         local now = os.clock()
         local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
-        if TieMethod ~= 'off' and (not same or now - (KK.TieAt or 0) >= TIE_REFRESH) then
+        -- WRITE GATE - throttled on the ATTEMPT, not on success. A genuinely new tie target writes at
+        -- once; after that, 'ref' re-writes at most once per TieRefresh s whether the last write
+        -- succeeded or FAILED. This is the lkill crash fix: a failed ref write left KK.Tied = false, so
+        -- `same` stayed false and the knock loop's Stepped+inline+deferred calls re-fired ~3x/frame
+        -- (~180/s) - the write storm that trips "There was a problem sending data" and kicks the stand.
+        -- Gating on KK.TieAttemptAt caps retries (and steady re-asserts) at ~1/TieRefresh. 'part' still
+        -- writes every call like the reference scripts (the engine drops a remote value).
+        local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
+        if TieMethod ~= 'off' and (TieMethod == 'part' or attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH) then
             if not same then
                 Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (" .. TieMethod .. ", " .. TieWrite .. ")")
             end
+            KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
             local ok = false
             if sethiddenproperty and TieMethod == 'part' then
                 -- classic tie (moonstand / skido bot): raw part into PhysicsRepRootPart (ignored post-rollout)
@@ -1192,7 +1229,19 @@ do
             elseif TieMethod == 'ref' then
                 ok = writeRef(myRoot, handle(part))
             end
-            if ok then KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now end
+            if ok then
+                KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
+                if not same then
+                    -- untie the moment the tied part leaves the world (target died / reset / left),
+                    -- instead of waiting for the kill loop to notice
+                    if KK.TieWatch then KK.TieWatch:Disconnect() end
+                    KK.TieWatch = part.AncestryChanged:Connect(function()
+                        if KK.TiedTo == part and not part:IsDescendantOf(workspace) then
+                            untie(KK.TieRoot)
+                        end
+                    end)
+                end
+            end
         end
         local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
         if hum then
