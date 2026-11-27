@@ -1,22 +1,34 @@
 getgenv().Settings = {
-    Position      = 'Back',
-    FlyMode       = 'Hover',
-    CrewID        = 34335843,
-    AntiStomp    = true,
-    Emote         = false,
-    EmoteId       = 137057022541237,
-    AutoMask      = true,
-    AutoArmor     = false,
-    FPSCAP        = true,
-    LowGraphics   = false,
-    Hidescreen    = false,
+    Position      = 'Back',      -- where the stand floats: Back | Left | Right | Under | Under2 | Fly
+    FlyMode       = 'Hover',     -- Hover = always hover anim | Fly = fly anim while you move
+    CrewID        = 34335843,    -- crew the stand joins with the "crew" command
+    AntiStomp    = true,        -- reset when knocked so the stand can't be stomped / grabbed / bagged
+    Emote         = false,       -- start in emote mode ("emote on|off" toggles it live)
+    EmoteId       = 137057022541237,   -- catalog emote to force (Passinho do Jamal - BEST OG)
+    AutoMask      = true,        -- buy + wear a mask on every spawn
+    AutoArmor     = false,       -- rebuy armor when it drops ("armor on|off")
+    FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
+    LowGraphics   = false,       -- strip textures / effects on the stand's client
+    Hidescreen    = false,       -- turn 3D rendering off on the stand's client
+    MobileSafe    = 'auto',      -- 'auto' = on for phones/tablets | true | false. On = no hidden-property tie
+                                 -- (mobile executors can kick with "There was a problem sending data"). CFrame only.
+    StrafeRadius  = 90,          -- loop kill modes: far-strafe orbit radius around the target / their body
+    StrafeHeight  = 45,          -- loop kill modes: far-strafe height above them
 }
+
+--==================================================================
+-- 2. SHARED (loaded on BOTH accounts)
+--   * PLACES   - tp / drop spots (bot uses the CFrames, panel lists the names)
+--   * COMMANDS - every command + description (bot handler, panel autocomplete, help)
+--   * IsOwnerName - matches the owner by the configured name (owner chat commands)
+--==================================================================
 local PLACES = {
     base=CFrame.new(-797,-39,-886), reset=CFrame.new(-475,24,-647), gun=CFrame.new(-162,-18,-297),
     bank=CFrame.new(-445,39,-284), club=CFrame.new(-264,-6,-379), casino=CFrame.new(-1001,80,-230),
     mil=CFrame.new(36,50,-832), school=CFrame.new(-586,68,326), subway=CFrame.new(646,47,-68),
     sewer=CFrame.new(172,-41,156), armor=CFrame.new(408,48,-43), safe1=CFrame.new(0,15,213),
     void=CFrame.new(-100,-100,-100),
+    -- extra spots (taken from the skido bot's tp list; names above keep their old coords)
     rev=CFrame.new(-638.7,21.7,-135.1), db=CFrame.new(-1043.9,21.7,-271.7), ufo=CFrame.new(80.1,139,-660.8),
     downhill=CFrame.new(-557.7,8,-734.8), food1=CFrame.new(-333.2,23.7,-297.6), fired=CFrame.new(-164.9,21.7,-126.4),
     fitness=CFrame.new(-75,21.7,-593), firearmor=CFrame.new(98.3,22.7,-334.6), food2=CFrame.new(299.1,49.3,-612.8),
@@ -25,6 +37,8 @@ local PLACES = {
     skate=CFrame.new(-790.6,22,-495), park=CFrame.new(-260.3,22.1,-756.1), taco=CFrame.new(574,51,-478.6),
     grave=CFrame.new(157.3,21.7,78.5), train=CFrame.new(-428.6,-21.3,111), rpg=CFrame.new(89.2,-26.8,-271.5),
 }
+
+-- every command the stand's file listener understands. arg: "player" | "place" | "toggle" | "number" | "text" | nil
 local COMMANDS = {
     { name="bring",    arg="player", desc="carry the target to you" },
     { name="knock",    arg="player", desc="knock the target (normal kill, no stomp)" },
@@ -71,21 +85,39 @@ local COMMANDS = {
 }
 local CMD_BY_NAME = {}
 for _, c in ipairs(COMMANDS) do CMD_BY_NAME[c.name] = c end
+
+-- the owner by the CONFIGURED name (works even while the OWNER player object is nil, e.g. rejoining)
+-- the owner = exact USERNAME. Not display name: those aren't unique, anyone could copy it.
 local function IsOwnerName(p)
     local n = tostring(getgenv().Owner or ""):lower()
     return p ~= nil and n ~= "" and p.Name:lower() == n
 end
+
+--==================================================================
+-- 3. OWNER PANEL (only built on the owner account)
+-- The execution guard below runs this instead of the stand when the account
+-- running the file IS getgenv().Owner. Command bar + autocomplete, TP Places,
+-- quick chips; it talks to the stand alt through stand_ctrl.txt (same executor).
+--==================================================================
 local function RunStandController()
     local Players = game:GetService("Players")
     local UIS     = game:GetService("UserInputService")
     local LP      = Players.LocalPlayer
     local Camera  = workspace.CurrentCamera
+
     if _G.STAND_CTRL_LOADED then
+        -- re-run = rebuild the panel
         pcall(function() _G.STAND_CTRL_GUI:Destroy() end)
     end
     _G.STAND_CTRL_LOADED = true
-    local FILE      = "stand_ctrl.txt"
+
+    --------------------------------------------------------------------
+    -- CONFIG
+    --------------------------------------------------------------------
+    local FILE      = "stand_ctrl.txt"   -- shared command file (must match the stand)
     local StudLimit = 200
+
+    -- quick-chip / hotkey actions -> the command word sent (target auto-filled)
     local QUICK = {
         { label="Bring",  cmd="bring",  key=Enum.KeyCode.One,   pad=Enum.KeyCode.DPadUp,   needTarget=true  },
         { label="View",   cmd="view",   key=Enum.KeyCode.Two,   pad=Enum.KeyCode.ButtonY,  needTarget=true  },
@@ -95,6 +127,10 @@ local function RunStandController()
         { label="Flame",  cmd="flame",  key=Enum.KeyCode.Six,   pad=Enum.KeyCode.DPadLeft,  needTarget=true },
         { label="STOP",   cmd="stop",   key=Enum.KeyCode.X,     pad=Enum.KeyCode.ButtonA,  needTarget=false },
     }
+
+    --------------------------------------------------------------------
+    -- THEME
+    --------------------------------------------------------------------
     local C = {
         bg      = Color3.fromRGB(14, 16, 22),
         panel   = Color3.fromRGB(22, 25, 33),
@@ -107,8 +143,14 @@ local function RunStandController()
         bad     = Color3.fromRGB(239, 68, 68),
         stop    = Color3.fromRGB(150, 40, 48),
     }
+
+    --------------------------------------------------------------------
+    -- IPC (skido sync): write "<tick>|<command line>". tick() is the PC's wall clock, shared with
+    -- the stand's client, so the stand runs any command stamped later than the last it ran -
+    -- no ids to reset, any load order, re-exec either side freely.
+    --------------------------------------------------------------------
     local lastSent = 0
-    local setStatus
+    local setStatus  -- fwd decl
     local history, histI = {}, 0
     local function sendLine(line)
         line = (line or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -118,18 +160,24 @@ local function RunStandController()
             if setStatus then setStatus("NO writefile!", true) end
             return
         end
-        lastSent = math.max(tick(), lastSent + 0.001)
+        lastSent = math.max(tick(), lastSent + 0.001)   -- strictly increasing even for two sends in one ms
         pcall(function() writefile(FILE, string.format("%.3f", lastSent) .. "|" .. line) end)
         if history[#history] ~= line then history[#history + 1] = line end
         histI = #history + 1
         if setStatus then setStatus("> " .. line) end
     end
+
+    --------------------------------------------------------------------
+    -- STAND-PUBLISHED FILES (name, places)
+    --------------------------------------------------------------------
     local function readSmall(path)
         if not (readfile and isfile) then return nil end
         local ok, data = pcall(function() return isfile(path) and readfile(path) end)
         if ok and type(data) == "string" and #data > 0 then return data end
         return nil
     end
+    -- the stand writes "name\ntick" every 2s: the name keeps target picking off the stand, the
+    -- tick says whether it's actually running right now
     local standName, standBeat, standNameAt = nil, 0, 0
     local function readStand()
         if os.clock() - standNameAt > 1 then
@@ -144,12 +192,16 @@ local function RunStandController()
     end
     local function getStandName() readStand() return standName end
     local function standAlive() readStand() return tick() - standBeat < 6 end
-    local function getPlaces()
+    local function getPlaces()   -- the shared PLACES table (top of file)
         local t = {}
         for k in pairs(PLACES) do t[#t + 1] = k end
         table.sort(t)
         return t
     end
+
+    --------------------------------------------------------------------
+    -- TARGET PICKING (owner side, for the quick chips / hotkeys)
+    --------------------------------------------------------------------
     local function root(char) local h = char and char:FindFirstChildOfClass("Humanoid") return h and h.RootPart end
     local function isOther(p) return p ~= LP and p.Name ~= getStandName() end
     local function isEnemy(p)
@@ -182,6 +234,7 @@ local function RunStandController()
         return best
     end
     local function pickTarget() return nearestToMouse() or nearestToOwner() end
+
     local function quick(entry)
         if entry.needTarget then
             local t = pickTarget()
@@ -191,6 +244,10 @@ local function RunStandController()
             sendLine(entry.cmd)
         end
     end
+
+    --------------------------------------------------------------------
+    -- GUI helpers
+    --------------------------------------------------------------------
     local function new(class, props, parent)
         local o = Instance.new(class)
         for k, v in pairs(props) do o[k] = v end
@@ -200,15 +257,20 @@ local function RunStandController()
     local function round(o, r) new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
     local function outline(o, color, tr) return new("UIStroke", { Color = color or C.line, Thickness = 1.2, Transparency = tr or 0.35 }, o) end
     local function esc(s) return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
+
     local W, H = 560, 124
     local gui = new("ScreenGui", { Name = "StandController", ResetOnSpawn = false,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = true })
     gui.Parent = (gethui and gethui()) or LP:WaitForChild("PlayerGui")
     _G.STAND_CTRL_GUI = gui
+
+    -- anchored bottom-centre: minimizing shrinks it down onto the bottom edge
     local frame = new("Frame", { Size = UDim2.fromOffset(W, H), AnchorPoint = Vector2.new(0.5, 1),
         Position = UDim2.new(0.5, 0, 1, -24), BackgroundColor3 = C.bg, BorderSizePixel = 0 }, gui)
     round(frame, 12)
     local frameStroke = outline(frame, C.accent, 0.5)
+
+    -- header: title + online dot + TP button + minimize (drag the header to move)
     local header = new("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 }, frame)
     new("TextLabel", { Size = UDim2.new(0, 80, 1, 0), Position = UDim2.fromOffset(16, 0), BackgroundTransparency = 1,
         Text = "STAND", TextColor3 = C.accent, TextSize = 13, Font = Enum.Font.GothamBold,
@@ -227,10 +289,13 @@ local function RunStandController()
     local minBtn = new("TextButton", { Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, -34, 0, 0),
         BackgroundTransparency = 1, Text = "-", TextColor3 = C.dim, TextSize = 18, Font = Enum.Font.GothamBold,
         AutoButtonColor = false }, header)
+
     function setStatus(s, bad)
         status.Text = s
         status.TextColor3 = bad and C.bad or C.dim
     end
+
+    -- command bar
     local body = new("Frame", { Size = UDim2.new(1, 0, 1, -28), Position = UDim2.fromOffset(0, 28),
         BackgroundTransparency = 1 }, frame)
     local inputWrap = new("Frame", { Size = UDim2.new(1, -24, 0, 38), Position = UDim2.fromOffset(12, 2),
@@ -245,6 +310,8 @@ local function RunStandController()
         BackgroundColor3 = C.accent, Text = ">", TextColor3 = C.bg, TextSize = 16, Font = Enum.Font.GothamBold,
         Visible = false, AutoButtonColor = false }, inputWrap)
     round(sendBtn, 6)
+
+    -- quick chips
     local chips = new("Frame", { Size = UDim2.new(1, -24, 0, 26), Position = UDim2.fromOffset(12, 48),
         BackgroundTransparency = 1 }, body)
     new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
@@ -264,6 +331,10 @@ local function RunStandController()
         b.MouseButton1Click:Connect(function() quick(entry) end)
         entry.btn = b
     end
+
+    --------------------------------------------------------------------
+    -- SUGGESTIONS (open ABOVE the bar - the panel sits at the bottom of the screen)
+    --------------------------------------------------------------------
     local ROW = 30
     local sugg = new("ScrollingFrame", { Size = UDim2.new(1, -24, 0, 0), Position = UDim2.fromOffset(12, 0),
         BackgroundColor3 = C.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.accent,
@@ -271,11 +342,13 @@ local function RunStandController()
     round(sugg, 8)
     outline(sugg)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, sugg)
-    local current = {}
+    local current = {}   -- current suggestion list { fill = "text to put in the box", label, desc }
+
     local function playerNames(prefix)
         local out = {}
         prefix = prefix:lower()
         for _, p in ipairs(Players:GetPlayers()) do
+            -- name suggestions include YOU (owner can be targeted); only the stand is left out
             if p.Name ~= getStandName() and (p.Name:lower():sub(1, #prefix) == prefix or p.DisplayName:lower():sub(1, #prefix) == prefix) then
                 out[#out + 1] = p
             end
@@ -283,12 +356,14 @@ local function RunStandController()
         table.sort(out, function(a, b) return a.Name:lower() < b.Name:lower() end)
         return out
     end
+
     local function buildSuggestions(text)
         local list = {}
         local lower = text:lower():gsub("^%s+", "")
         if lower == "" then return list end
         local cmd, rest = lower:match("^(%S+)%s+(.*)$")
         if not cmd then
+            -- still typing the command word
             for _, c in ipairs(COMMANDS) do
                 if c.name:sub(1, #lower) == lower then
                     local argHint = c.arg == "player" and " <name>" or c.arg == "place" and " <place|name>"
@@ -319,6 +394,7 @@ local function RunStandController()
         end
         return list
     end
+
     local function refreshSuggestions()
         for _, ch in ipairs(sugg:GetChildren()) do
             if ch:IsA("TextButton") then ch:Destroy() end
@@ -346,14 +422,16 @@ local function RunStandController()
             end)
         end
     end
+
     local function submit()
         local line = box.Text
         box.Text = ""
         sugg.Visible = false
         sendLine(line)
     end
+
     box:GetPropertyChangedSignal("Text"):Connect(function()
-        if box.Text:find("\t") then
+        if box.Text:find("\t") then   -- Tab is handled in InputBegan; just drop the tab char
             box.Text = (box.Text:gsub("\t", ""))
             return
         end
@@ -375,6 +453,10 @@ local function RunStandController()
         if enter then submit() end
     end)
     sendBtn.MouseButton1Click:Connect(submit)
+
+    --------------------------------------------------------------------
+    -- TP PLACES PANEL (click = "tp <place>")
+    --------------------------------------------------------------------
     local tpPanel = new("ScrollingFrame", { Size = UDim2.fromOffset(180, 240), Position = UDim2.new(1, 10, 1, -240),
         BackgroundColor3 = C.bg, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.accent,
         Visible = false, ZIndex = 20, CanvasSize = UDim2.new() }, frame)
@@ -410,6 +492,10 @@ local function RunStandController()
             tpStroke.Color, tpStroke.Transparency = C.line, 0.35
         end
     end)
+
+    --------------------------------------------------------------------
+    -- MINIMIZE + DRAG (header)
+    --------------------------------------------------------------------
     local minimized = false
     local function setMinimized(on)
         minimized = on
@@ -438,9 +524,14 @@ local function RunStandController()
             end
         end)
     end
+
+    --------------------------------------------------------------------
+    -- KEYS: ; focus, Up/Down history (while typing), quick hotkeys (not typing)
+    --------------------------------------------------------------------
     UIS.InputBegan:Connect(function(input, gpe)
         if box:IsFocused() then
             if input.KeyCode == Enum.KeyCode.Tab then
+                -- capture the top suggestion NOW (before any tab char lands), then apply it after the box updates
                 local s = current[1]
                 if s then
                     local fill = s.fill
@@ -470,10 +561,15 @@ local function RunStandController()
             end
         end
     end)
-    if writefile then pcall(function() writefile(FILE, "0|") end) end
+
+    --------------------------------------------------------------------
+    -- READ BACK the stand's replies. Dot: green = stand heartbeat fresh, grey = no stand running
+    -- (start / re-execute it on the alt), red = executor can't do files.
+    --------------------------------------------------------------------
+    if writefile then pcall(function() writefile(FILE, "0|") end) end   -- skido: clear any stale command on load
     if readfile and isfile then
         task.spawn(function()
-            local seen = readSmall("stand_status.txt") or ""
+            local seen = readSmall("stand_status.txt") or ""   -- don't echo a reply from an older session
             local wasAlive = nil
             while gui.Parent do
                 task.wait(0.1)
@@ -493,20 +589,26 @@ local function RunStandController()
     else
         dot.BackgroundColor3 = C.bad
     end
+
     setStatus(writefile and ("ready -> " .. FILE) or "NO writefile!", not writefile)
     warn("[StandCtrl] loaded. ; to type a command, Tab completes, 1-6/X quick actions.")
 end
+
+--==================================================================
+-- 4. ACCOUNT CHECK  (skido: the owner gets the panel, every other account is the stand)
+--==================================================================
 do
     local Players = game:GetService("Players")
     if not game:IsLoaded() then game.Loaded:Wait() end
     local me = Players.LocalPlayer
     local ownerName = tostring(getgenv().Owner or ""):lower()
-    local function note(msg)
+    local function note(msg)   -- console + on-screen toast, so a setup problem is never silent
         warn("[Stand] " .. msg)
         if writefile then pcall(function() writefile("stand_status.txt", os.clock() .. "\n" .. msg) end) end
         pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = msg, Duration = 10 }) end)
     end
     if not me or ownerName == "" then note("set getgenv().Owner to your main account's username"); return end
+    -- someone has the Owner setting as their DISPLAY name: tell the user the username to put there instead
     local function displayHint()
         for _, p in ipairs(Players:GetPlayers()) do
             if p.Name:lower() ~= ownerName and p.DisplayName:lower() == ownerName then
@@ -515,10 +617,12 @@ do
         end
         return ""
     end
+    -- EXACT username: an alt whose name merely starts with the owner's stays a stand
     if me.Name:lower() == ownerName then
         RunStandController()
         return
     end
+    -- wait as long as it takes for the owner to be in the server (never give up -> no re-execute)
     local function ownerHere()
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= me and IsOwnerName(p) then return true end
@@ -530,28 +634,50 @@ do
         repeat task.wait(0.5) until ownerHere()
         note("owner found - stand starting")
     end
-    StandStartTick = tick()
+    StandStartTick = tick()   -- panel commands stamped after this are ours
 end
+
+--==================================================================
+-- 5. STAND  (everything below runs only on the stand account)
+--==================================================================
 if getgenv().StandLoaded then
     pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = "already running", Duration = 5 }) end)
     return
 end
 getgenv().StandLoaded = true
+
 local S = getgenv().Settings or {}
+-- mobile-safe: forced by the setting, else auto = touch device with no keyboard
+MobileSafe = S.MobileSafe == true
+if S.MobileSafe ~= true and S.MobileSafe ~= false then
+    pcall(function()
+        local u = game:GetService("UserInputService")
+        MobileSafe = u.TouchEnabled and not u.KeyboardEnabled
+    end)
+end
+if MobileSafe then warn("[Stand] mobile-safe mode: CFrame-only movement (no tie)") end
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
-local VOID = CFrame.new(-897.66, -640.07, -709.88)
+local VOID = CFrame.new(-897.66, -640.07, -709.88)   -- under the map, where the stand waits
+
+-- live settings (commands change these)
 Pos               = S.Position or "Back"
 CrewID            = S.CrewID
 AntiStomp         = S.AntiStomp ~= false
 AutoArmor         = S.AutoArmor == true
 autodrop          = false
-TARGET = nil
+
+-- state
+TARGET = nil     -- player for bring / view
 follow, noclip, vanish, blocking = false, false, false, true
 Viewing, unViewingreal = false, false
-CmdGen = 0
-Busy = false
+CmdGen = 0       -- bumped by every command; long routines (tp / bring / buys) stop when it changes
+Busy = false     -- a utility routine (carry / shop / tp) owns the stand's position right now
+
+--------------------------------------------------------------------
+-- HELPERS
+--------------------------------------------------------------------
 local NOFLAG = { Value = false }
 function getRoot(v) local c = v and v.Character return c and c:FindFirstChild("HumanoidRootPart") end
 function getTorso(v) local c = v and v.Character return c and (c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso") or c:FindFirstChild("HumanoidRootPart")) end
@@ -563,6 +689,8 @@ local function bodyFlag(v, name)
 end
 function KO(v) return bodyFlag(v, "K.O") end
 function Dead(v) return bodyFlag(v, "Dead") end
+
+-- the owner, matched by the owner lock (UserId, else exact username)
 function FindOwnerPlayer()
     for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
         if p ~= STAND and IsOwnerName(p) then
@@ -572,11 +700,15 @@ function FindOwnerPlayer()
     return nil
 end
 OWNER = FindOwnerPlayer()
+
+-- status line for the owner's panel (stand_status.txt) + a toast on the stand
 function Report(msg)
     msg = tostring(msg)
     if writefile then pcall(function() writefile("stand_status.txt", os.clock() .. "\n" .. msg) end) end
     pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = msg, Duration = 3 }) end)
 end
+
+-- say something in chat (TextChatService or legacy chat, whichever this server has)
 local TCS = game:GetService("TextChatService")
 function Chat(msg)
     pcall(function()
@@ -590,27 +722,38 @@ function Chat(msg)
         end
     end)
 end
+
+-- player by name prefix (Name or DisplayName); never the stand itself. The owner CAN be named.
 function gplr(name)
     local s = tostring(name or ""):lower()
     if s == "" then return nil end
     local list = game:GetService("Players"):GetPlayers()
-    for _, v in ipairs(list) do
+    for _, v in ipairs(list) do   -- starts-with wins (short names hit the right person)
         if v ~= STAND and (v.Name:lower():sub(1, #s) == s or v.DisplayName:lower():sub(1, #s) == s) then
             return v
         end
     end
-    for _, v in ipairs(list) do
+    for _, v in ipairs(list) do   -- then contains, like moonstand
         if v ~= STAND and (v.Name:lower():find(s, 1, true) or v.DisplayName:lower():find(s, 1, true)) then
             return v
         end
     end
     return nil
 end
+
+
+--------------------------------------------------------------------
+-- SAFETY HOOKS
+--------------------------------------------------------------------
+-- MainEvent guard: drop ONLY the known detection / ban remotes. (The old OP VAULT hook was a
+-- whitelist that also dropped the game's own SwingHit / CalculateShootClient = no damage ever.)
 local BLOCKED_REMOTES = {
     CHECKER=true, CHECKER_1=true, CHECKER_4=true, TeleportDetect=true, OneMoreTime=true,
     GUI_CHECK=true, checkingSPEED=true, BANREMOTE=true, KICKREMOTE=true, BR_KICKPC=true,
     BR_KICKMOBILE=true, PERMAIDBAN=true, INVISHIT=true,
 }
+-- ONE light hook, only when the executor has the API (mobile-safe: no raw metatable editing,
+-- no checkcaller/getfenv on every call - those broke / lagged mobile executors). Skipped = no guard.
 pcall(function()
     if not (hookmetamethod and getnamecallmethod) then return end
     local wrap = newcclosure or function(f) return f end
@@ -622,6 +765,7 @@ pcall(function()
         return old(self, ...)
     end))
 end)
+-- anti-AFK
 pcall(function()
     local vu = game:GetService("VirtualUser")
     STAND.Idled:Connect(function()
@@ -630,6 +774,10 @@ pcall(function()
         vu:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
     end)
 end)
+
+--------------------------------------------------------------------
+-- CLIENT SETUP (fps, graphics, void pad, float pad)
+--------------------------------------------------------------------
 StandFps = (S.FPSCAP == true and 30) or tonumber(S.FPSCAP) or nil
 if StandFps and setfpscap then pcall(setfpscap, StandFps) end
 if S.Hidescreen == true then pcall(function() rs:Set3dRenderingEnabled(false) end) end
@@ -648,11 +796,12 @@ if S.LowGraphics == true then
         end
     end)
 end
+-- seats would snap the stand into a sit
 for _, e in ipairs(workspace:GetDescendants()) do
     if e:IsA("Seat") then e:Destroy() end
 end
 workspace.FallenPartsDestroyHeight = -10000
-do
+do  -- pad under the void spot so the stand has somewhere to stand while it waits
     local pad = Instance.new("Part")
     pad.Name, pad.Size, pad.Anchored = "AntiAutoKill", Vector3.new(100, 2, 100), true
     pad.CFrame = VOID * CFrame.new(0, -10, 0)
@@ -661,6 +810,11 @@ end
 local float = Instance.new("Part")
 float.Name, float.Size, float.Anchored, float.Transparency = "FLOATPART", Vector3.new(6, 1, 6), true, 1
 float.Parent = workspace
+
+--------------------------------------------------------------------
+-- SHOP: find a shop item by NAME PREFIX (prices change between updates) and buy it the verified
+-- way: 2 studs above the NPC head, click every 0.2s (every-frame clicks trip DH's buy lockout).
+--------------------------------------------------------------------
 function ShopItem(prefix)
     local ig = workspace:FindFirstChild("Ignored")
     local shop = ig and ig:FindFirstChild("Shop")
@@ -693,6 +847,10 @@ function BuyItem(prefix, done, timeout, clicks)
     Busy = wasBusy
     return (done == nil) or (done() and true or false)
 end
+
+--------------------------------------------------------------------
+-- FOLLOW: float next to the owner in the Pos slot, hover / fly animation (skido style)
+--------------------------------------------------------------------
 local Anim = { hover = nil, fly = nil, hum = nil }
 local function loadAnims()
     local hum = getHumanoid(STAND)
@@ -709,7 +867,7 @@ local function loadAnims()
     Anim.hover, Anim.fly = load(3541114300), load(3541044388)
 end
 local function setAnim(moving)
-    if EmoteMode then return end
+    if EmoteMode then return end   -- emote mode owns the animations (it stops every other track)
     loadAnims()
     local want = (moving and S.FlyMode == "Fly" and Anim.fly) or Anim.hover
     for _, t in ipairs({ Anim.hover, Anim.fly }) do
@@ -722,8 +880,16 @@ local function stopAnims()
         if t and t.IsPlaying then pcall(function() t:Stop(0.25) end) end
     end
 end
+
+--------------------------------------------------------------------
+-- EMOTE MODE (ported from Revenant's Auto Emote): force one emote and keep it playing every frame,
+-- stopping every other track (hover / fly / walk / idle / punch / charge), so it holds through follow
+-- AND every kill (hits are server-side, killing the swing anim doesn't stop damage).
+-- The id is a CATALOG emote, which LoadAnimation can't play directly (empty clip) - GetObjects on it
+-- returns an Animation whose AnimationId is the REAL animation; raw Animation fallback if that fails.
+--------------------------------------------------------------------
 EmoteMode = S.Emote == true
-EmoteId   = S.EmoteId or 137057022541237
+EmoteId   = S.EmoteId or 137057022541237   -- Passinho do Jamal (BEST OG)
 do
     local AE = { Track = nil, Hum = nil, Anim = nil, Resolving = false, Id = nil }
     local function resolveAnim()
@@ -739,7 +905,7 @@ do
                 anim = Instance.new("Animation")
                 anim.AnimationId = "rbxassetid://" .. tostring(id)
             end
-            if id == EmoteId then AE.Anim, AE.Id = anim, id end
+            if id == EmoteId then AE.Anim, AE.Id = anim, id end   -- ignore a resolve for an id that changed meanwhile
             AE.Resolving = false
         end)
     end
@@ -751,9 +917,9 @@ do
         local hum = getHumanoid(STAND)
         local animator = hum and hum:FindFirstChildOfClass("Animator")
         if not animator then return end
-        if AE.Id ~= EmoteId then aeOff(); AE.Anim = nil end
+        if AE.Id ~= EmoteId then aeOff(); AE.Anim = nil end   -- emote id changed: re-resolve
         if not AE.Anim then resolveAnim() return end
-        if AE.Hum ~= hum then aeOff() end
+        if AE.Hum ~= hum then aeOff() end   -- respawned: rebuild the track on the new body
         if not AE.Track then
             local ok, track = pcall(function() return animator:LoadAnimation(AE.Anim) end)
             if not ok or not track then ok, track = pcall(function() return hum:LoadAnimation(AE.Anim) end) end
@@ -780,22 +946,31 @@ do
             aeForce()
         elseif wasOn then
             wasOn = false
-            aeOff()
+            aeOff()   -- follow's setAnim brings the hover back next frame
         end
     end)
 end
+
 local SLOTS = { Back =CFrame.new(0.6, 2, 2), Left = CFrame.new(-2, 2, 2.5), Right = CFrame.new(2, 2, 2.5),
     Under = CFrame.new(-1, -50, 0), Under2 = CFrame.new(0, -3, 0), Fly = CFrame.new(100, 500, 100) }
+
+-- stop whatever the stand is doing
 function Stop()
     pcall(function() getHumanoid(STAND):UnequipTools() end)
     follow, noclip, vanish = false, false, false
     Viewing, unViewingreal = false, true
     blocking = true
 end
+-- go back to floating next to the owner
 function Summon()
     Stop()
     follow, noclip = true, true
 end
+
+--------------------------------------------------------------------
+-- CARRY (tp / save / bring / drop): sit 3.5 over the knocked torso, fire Grabbing every 0.3s until
+-- a GRABBING_CONSTRAINT exists (6s cap), carry to dest, hold 0.4s, fire again to drop.
+--------------------------------------------------------------------
 local function isGrabbing(plr)
     local c = plr and plr.Character
     return (c and c:FindFirstChild("GRABBING_CONSTRAINT")) ~= nil
@@ -830,20 +1005,28 @@ function CarryTo(plr, dest)
         if cf and r then r.CFrame = cf; r.AssemblyLinearVelocity = Vector3.zero end
         rs.Heartbeat:Wait()
     end
-    pcall(function() MainEvent:FireServer("Grabbing", false) end)
+    pcall(function() MainEvent:FireServer("Grabbing", false) end)   -- drop
     task.wait(0.2)
     Busy = false
     return true
 end
 local function ownerDrop() local r = getRoot(OWNER) return r and r.CFrame * CFrame.new(0, 0, -3) end
+
+-- pick the owner up when they're knocked and carry them somewhere safe
 function SAVEOWNER()
     Stop()
     if KO(OWNER).Value == true then CarryTo(OWNER, CFrame.new(-328, 82, -305)) end
     Summon()
 end
+
+-- DH only lets you carry a KNOCKED body. Every knock on the stand (tp / bring / knock) is Revenant's
+-- NORMAL KILL, defined with the kill engine below as the global KnockDown (called at run time).
 local function PunchDown(plr, timeout)
     return KnockDown(plr, timeout)
 end
+
+-- TP the owner: leave the crew (crewmates can't damage each other), punch the owner down
+-- (20s cap, cancellable), carry them to cframe, rejoin the crew.
 function TP(cframe)
     if not (OWNER and OWNER.Character) then return end
     Stop()
@@ -856,12 +1039,14 @@ function TP(cframe)
         PunchDown(OWNER, 20)
     end
     if KO(OWNER).Value == true and gen == CmdGen then
-        task.wait(0.3)
+        task.wait(0.3)   -- let the knock settle before grabbing
         CarryTo(OWNER, cframe)
     end
     Summon()
     if leftCrew then task.wait(2); MainEvent:FireServer("JoinCrew", CrewID) end
 end
+
+-- drop whoever we're carrying at cframe
 function TPGrabbed(cframe)
     Stop()
     noclip, Busy = true, true
@@ -873,6 +1058,8 @@ function TPGrabbed(cframe)
     Busy = false
     Summon()
 end
+
+-- bring a player to the owner: knock them (25s cap), carry them over, drop them in front
 function BringTarget(plr)
     if not plr or plr == STAND then return end
     local gen = CmdGen
@@ -888,11 +1075,28 @@ function BringTarget(plr)
     end
     Summon()
 end
+
+--------------------------------------------------------------------
+-- KNIFE KILL (ported from Revenant's Knife Kill, "Knife Light" mode): buy / equip a knife, glue
+-- 1.5 studs on the target's BACK facing their way (PhysicsRepRootRef tie + CFrame on Heartbeat and
+-- RenderStepped, no prediction), and light-tap the knife (Activate + Deactivate) up to 3x per frame
+-- (Heartbeat / Stepped / RenderStepped) until they're K.O, then stomp until Dead.
+--   knife <name>      kill once, then back to the owner (30s knock cap)
+--   loopknife <name>  re-kill every respawn until "stop" / any new command
+-- ForceField (spawn shield) = wait in the void, never glued to someone we can't hurt.
+--------------------------------------------------------------------
 KnifeActive = false
 do
     local KK = { Standoff = 1.5, Taps = 3, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
-        Safe = false }
-    local SAFE_VOID = CFrame.new(18812581888888, 1E+29, 998235235621111)
+        Safe = false, Center = nil }   -- Safe = loop modes: every hide is the FAR STRAFE below
+    -- FAR STRAFE (loop modes, replaces the old 1e29 "Safe Mode" void that kicked mobile executors with
+    -- "There was a problem sending data"): circle the target - or where they died - Radius studs out and
+    -- Height up, moving every frame, plain CFrame (no tie). Too far to melee, a moving target for guns.
+    local STRAFE = { Radius = tonumber(S.StrafeRadius) or 90, Height = tonumber(S.StrafeHeight) or 45, Speed = 2.5 }
+
+    -- TIE (Revenant PR.tie, "dh" method): PhysicsRepRootRef only takes an InstanceRef; an Instance put in an
+    -- attribute comes back as one. Untie = a handle to OUR OWN root (nil is rejected). Never tie to an
+    -- anchored part (a knocked body's root is anchored - tying to it froze our replication).
     local holder = Instance.new("Folder")
     local function handle(part)
         if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
@@ -919,7 +1123,7 @@ do
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
         if part.Anchored then untie(myRoot) return end
-        if sethiddenproperty then
+        if sethiddenproperty and not MobileSafe then   -- mobile executors mangle this write -> kick
             pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
             local h = handle(part)
             if h and pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h) then KK.Tied = true end
@@ -936,6 +1140,7 @@ do
             hum.PlatformStand = true
         end
     end
+
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
     local function isKnife(t) return t:IsA("Tool") and t.Name:lower():find("knife") ~= nil end
     local function heldKnife()
@@ -949,18 +1154,32 @@ do
         return nil
     end
     local function shielded(plr) return plr.Character ~= nil and plr.Character:FindFirstChildOfClass("ForceField") ~= nil end
-    local function hide(r)
+
+    -- where the stand waits while the target can't be hurt (dead / respawning / spawn shield / reloading).
+    -- Loop modes = FAR STRAFE: untie every frame (a live tie would replicate us onto the target, not the
+    -- strafe spot), orbit their live root (or their last known spot while they're gone), and only leave
+    -- the orbit to strike. Once modes = the plain under-map VOID spot.
+    local function strafeCF(center)
+        local t = os.clock()
+        local a = t * STRAFE.Speed
+        local rad = STRAFE.Radius * (1 + 0.25 * math.sin(t * 1.7))          -- breathe in/out, no fixed ring
+        local pos = center + Vector3.new(math.cos(a) * rad, STRAFE.Height + 8 * math.sin(t * 2.3), math.sin(a) * rad)
+        return CFrame.lookAt(pos, Vector3.new(center.X, pos.Y, center.Z))
+    end
+    local function hide(r, plr)
         untie(r)
         if KK.Safe then
-            if workspace.FallenPartsDestroyHeight == workspace.FallenPartsDestroyHeight then
-                pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
-            end
-            r.CFrame = SAFE_VOID
+            local tRoot = plr and getRoot(plr)
+            if tRoot then KK.Center = tRoot.Position end
+            KK.Center = KK.Center or r.Position
+            r.CFrame = strafeCF(KK.Center)
         else
             r.CFrame = VOID
         end
         still(r)
     end
+
+    -- glued Standoff studs behind their root, level, facing the way they face (from their LIVE root)
     local function attachCF(tRoot)
         local look = tRoot.CFrame.LookVector
         local flat = Vector3.new(look.X, 0, look.Z)
@@ -968,6 +1187,7 @@ do
         local pos = tRoot.Position - flat * KK.Standoff
         return CFrame.lookAt(pos, pos + flat)
     end
+    -- one light stab: press + release in the same frame (Revenant LightRelease = true, user-verified)
     local function tap(k)
         pcall(function() k:Activate() end)
         pcall(function() k:Deactivate() end)
@@ -977,6 +1197,8 @@ do
         local k = KK.Knife
         if k and k.Parent and k.Parent == STAND.Character then tap(k) end
     end
+
+    -- knife until K.O. Returns "ko", "dead" (someone else killed them), or nil (cancelled / timed out)
     local function knifeDown(plr, gen, timeout)
         local t0, sawAlive, result = os.clock(), false, nil
         KK.Pin = false
@@ -991,14 +1213,14 @@ do
             rs.Heartbeat:Wait()
             KK.Pin = false
             if gen ~= CmdGen then break end
-            Busy, follow, noclip, blocking = true, false, true, false
+            Busy, follow, noclip, blocking = true, false, true, false   -- a respawn's reset can't hand us back to follow
             local r, tRoot, hum = getRoot(STAND), getRoot(plr), getHumanoid(plr)
             local alive = tRoot ~= nil and hum ~= nil and hum.Health > 0 and Dead(plr).Value ~= true
             if alive and KO(plr).Value == true then result = "ko" break end
             if sawAlive and not alive and Dead(plr).Value == true then result = "dead" break end
             if r then
                 if not alive or shielded(plr) then
-                    hide(r)
+                    hide(r, plr)                         -- not killable yet: void (once) / far strafe (loop)
                 else
                     sawAlive = true
                     local k = heldKnife()
@@ -1032,6 +1254,13 @@ do
         untie(getRoot(STAND))
         return result
     end
+
+    -- STOMP = Revenant's "Weld" method: tie onto the knocked TORSO (not the root - a knocked root is
+    -- anchored and tying to it froze our replication) + upright CFrame Up studs above it every frame, and
+    -- re-fire "Stomp" every Retry with any held tool put back first (a held tool eats the stomp).
+    -- Landed = victim Dead / SDeath / hp 0 / body gone or respawned, or OUR hp/armor jumped right after a
+    -- stomp (DH heals the stomper the same frame it lands). Gives up if they're up for 0.4s, we get
+    -- knocked, or after 6s.
     local STOMP_UP, STOMP_RETRY = 3.5, 0.025
     local function knockedBody(char)
         return char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("LowerTorso")
@@ -1047,7 +1276,7 @@ do
         local t0, last, upAt = os.clock(), 0, nil
         local vc = plr.Character
         local hp0, ar0 = myHpArmor()
-        untie(getRoot(STAND))
+        untie(getRoot(STAND))   -- clean slate: drop the knock loop's tie before re-tying to the torso
         local landed = false
         while gen == CmdGen and os.clock() - t0 < 6 do
             local now = os.clock()
@@ -1065,7 +1294,7 @@ do
                 break
             end
             if KO(plr).Value == true then upAt = nil else upAt = upAt or now end
-            if (upAt and now - upAt >= 0.4) or KO(STAND).Value == true then break end
+            if (upAt and now - upAt >= 0.4) or KO(STAND).Value == true then break end   -- they got up / we're down
             Busy, follow, noclip, blocking = true, false, true, false
             local body, r = knockedBody(vc), getRoot(STAND)
             if body and r then
@@ -1088,11 +1317,22 @@ do
         untie(getRoot(STAND))
         return landed
     end
+
+    --------------------------------------------------------------------
+    -- FLAME KILL (ported from Revenant's Flame Kill): hover Height (13) studs above the target's torso
+    -- with the flamethrower NOZZLE centred over them and pointing straight down (we turn/slide our root
+    -- so the nozzle lines up - replaces holding right-click), tie + CFrame every Heartbeat, hold fire.
+    -- getAim + Mouse.Hit are pointed at their torso while burning (hooks installed on first use only).
+    -- Auto-buys the flamethrower / ammo, tops the mag up while waiting, emergency-reloads under the map
+    -- when it runs dry on a live target. Knocked -> the same stomp as knife.
+    --------------------------------------------------------------------
     local FL = { Height = 13, ReloadEvery = 1.5, LastReload = 0, Reloading = false, ReloadStart = 0,
         ReloadTimeout = 4, EmptySince = nil, AmmoClicks = 3, Aim = nil, Hooked = false }
     local FLAME = "[Flamethrower]"
     local DOWN = CFrame.Angles(-math.pi / 2, 0, 0)
     local WORLD_DOWN = Vector3.new(0, -1, 0)
+
+    -- aim redirect, gated on FL.Aim (nil = untouched game behaviour)
     local function hookFlameAim()
         if FL.Hooked then return end
         FL.Hooked = true
@@ -1117,7 +1357,7 @@ do
                 return orig(...)
             end
         end)
-        pcall(function()
+        pcall(function()   -- Mouse.Hit/Target redirect; hookmetamethod only (skipped if the executor lacks it)
             if not hookmetamethod then return end
             local mouse = STAND:GetMouse()
             local wrap = newcclosure or function(f) return f end
@@ -1134,21 +1374,24 @@ do
             end))
         end)
     end
+
     local function findFlame()
         local c, bp = STAND.Character, STAND:FindFirstChild("Backpack")
         return (c and c:FindFirstChild(FLAME)) or (bp and bp:FindFirstChild(FLAME))
     end
     local function nozzleOf(f)
-        local p = f:FindFirstChild("Part")
+        local p = f:FindFirstChild("Part")   -- holds the Flame emitter (EmissionDirection = Front)
         return (p and p:IsA("BasePart") and p) or f:FindFirstChild("Handle")
     end
+    -- base = Height above the torso facing down; then rotate so the nozzle's look is straight down and
+    -- slide sideways so the nozzle (not our root) is dead above the torso. Object space = no feedback loop.
     local function flameCF(myRoot, torsoPos, nozzle)
         local base = CFrame.new(torsoPos + Vector3.new(0, FL.Height, 0))
         if not nozzle then return base * DOWN end
         local rc = myRoot.CFrame
         local rel = rc:PointToObjectSpace(nozzle.Position)
         local look = rc:VectorToObjectSpace(nozzle.CFrame.LookVector)
-        if rel.Magnitude > 12 then return base * DOWN end
+        if rel.Magnitude > 12 then return base * DOWN end   -- not in hand yet / mid-weld
         local axis = look:Cross(WORLD_DOWN)
         if axis.Magnitude < 1e-4 then return base * DOWN end
         local cf = base * CFrame.fromAxisAngle(axis.Unit, math.acos(math.clamp(look:Dot(WORLD_DOWN), -1, 1)))
@@ -1159,7 +1402,7 @@ do
         local a, m = f:FindFirstChild("Ammo"), f:FindFirstChild("MaxAmmo")
         return a and tonumber(a.Value), m and tonumber(m.Value)
     end
-    local function reserveAmmo()
+    local function reserveAmmo()   -- nil = unknown
         local df = STAND:FindFirstChild("DataFolder")
         local inv = df and df:FindFirstChild("Inventory")
         local v = inv and inv:FindFirstChild(FLAME)
@@ -1180,6 +1423,8 @@ do
         FL.Aim = nil
         if f and off then pcall(function() f:Deactivate() end) end
     end
+
+    -- same contract as knifeDown: "ko", "dead" or nil
     local function flameDown(plr, gen, timeout)
         hookFlameAim()
         local t0, sawAlive, result = os.clock(), false, nil
@@ -1196,10 +1441,12 @@ do
             if sawAlive and not alive and Dead(plr).Value == true then result = "dead" break end
             local f = r and hum and findFlame()
             if r and hum and not f then
+                -- no flamethrower: buy it (untied, so the shop CFrame isn't relative to the target)
                 holdFire(true); untie(r)
                 BuyItem("[Flamethrower]", function() return findFlame() ~= nil end, 8)
                 Busy = true
             elseif f then
+                -- mag empty + no reserve (or a reload hasn't refilled it in 4s) -> buy ammo
                 local a = ammoOf(f)
                 local needAmmo = false
                 if a and a <= 0 then
@@ -1216,10 +1463,11 @@ do
                     FL.EmptySince, FL.LastReload = nil, 0
                     Busy = true
                 elseif not alive or shielded(plr) then
-                    holdFire(true); hide(r)
+                    holdFire(true); hide(r, plr)         -- not killable yet: void / far strafe, mag topped up
                     topUp(f, hum)
                 else
                     sawAlive = true
+                    -- EMERGENCY RELOAD: dry on a live target -> under the map until refilled (or partial after 4s)
                     local now, max = ammoOf(f)
                     if now and now <= 0 and not FL.Reloading then
                         FL.Reloading, FL.ReloadStart, FL.LastReload = true, os.clock(), 0
@@ -1230,7 +1478,7 @@ do
                         if not now or full or partial then FL.Reloading = false end
                     end
                     if FL.Reloading then
-                        holdFire(true); hide(r)
+                        holdFire(true); hide(r, plr)
                         tryReload(f, hum)
                     else
                         if f.Parent ~= STAND.Character then pcall(function() hum:EquipTool(f) end) end
@@ -1250,8 +1498,17 @@ do
         untie(getRoot(STAND))
         return result
     end
+
+    --------------------------------------------------------------------
+    -- NORMAL KILL knock (ported from Revenant's Normal Kill) - the stand's ONE knock method (tp / bring /
+    -- knock): sit Depth (2.5) studs UNDER the target's feet, facing straight UP at them, and charge-press
+    -- the fists (Activate, no release) every Rate. Attach = tie + CFrame + zeroed velocity, re-applied in
+    -- EVERY physics phase: Stepped (pre-physics), Heartbeat (main), and a deferred re-pin after every other
+    -- Heartbeat handler. Noclip so the floor can't shove us. Shielded / dead = wait in the void.
+    -- Returns when they're K.O / Dead, after timeout s, or on any new command; then pops back up top.
+    --------------------------------------------------------------------
     local NK = { Depth = 2.5, Rate = 0.03, Pin = false, PinRoot = nil, PinHum = nil, Surface = nil }
-    local UP = CFrame.Angles(math.pi / 2, 0, 0)
+    local UP = CFrame.Angles(math.pi / 2, 0, 0)   -- LookVector straight up
     local function underCF(tRoot, tHum)
         local feet = tRoot.Position.Y - ((tonumber(tHum.HipHeight) or 2) + tRoot.Size.Y / 2)
         local pos = Vector3.new(tRoot.Position.X, feet - NK.Depth, tRoot.Position.Z)
@@ -1260,7 +1517,7 @@ do
         flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
         return CFrame.lookAt(pos, pos + flat) * UP
     end
-    local function nkPin()
+    local function nkPin()   -- one full attach write from the target's LIVE root
         if not NK.Pin then return end
         local tRoot, tHum, r = NK.PinRoot, NK.PinHum, getRoot(STAND)
         if not (r and tRoot and tRoot.Parent and tHum and tHum.Health > 0) then return end
@@ -1282,30 +1539,31 @@ do
         end
         return nil
     end
+
     function KnockDown(plr, timeout)
         local gen = CmdGen
         local t0, last = os.clock(), 0
         NK.Pin, NK.Surface = false, nil
-        local stConn = rs.Stepped:Connect(nkPin)
+        local stConn = rs.Stepped:Connect(nkPin)   -- pre-physics re-tie: what physics simulates + replicates
         while gen == CmdGen and os.clock() - t0 < (timeout or 25) and plr.Parent do
             rs.Heartbeat:Wait()
             NK.Pin = false
             if gen ~= CmdGen then break end
             if KO(plr).Value == true or Dead(plr).Value == true then break end
-            Busy, follow, noclip, blocking = true, false, true, false
+            Busy, follow, noclip, blocking = true, false, true, false   -- noclip = floor can't shove us
             local r, tRoot, tHum = getRoot(STAND), getRoot(plr), getHumanoid(plr)
             if r then
                 if not (tRoot and tHum and tHum.Health > 0) or shielded(plr) then
-                    hide(r)
+                    hide(r, plr)                              -- not hittable yet: void (once) / far strafe (loop)
                 else
                     local f = fists()
                     NK.Surface = tRoot.Position
                     NK.PinRoot, NK.PinHum, NK.Pin = tRoot, tHum, true
                     nkPin()
-                    task.defer(nkPin)
+                    task.defer(nkPin)                         -- last word this frame
                     if f and os.clock() - last >= NK.Rate then
                         last = os.clock()
-                        pcall(function() f:Activate() end)
+                        pcall(function() f:Activate() end)    -- charge press (no release)
                     end
                 end
             end
@@ -1315,18 +1573,22 @@ do
         local r = getRoot(STAND)
         untie(r)
         pcall(function() getHumanoid(STAND):UnequipTools() end)
-        if r and NK.Surface then r.CFrame = CFrame.new(NK.Surface + Vector3.new(0, 3, 0)); still(r) end
+        if r and NK.Surface then r.CFrame = CFrame.new(NK.Surface + Vector3.new(0, 3, 0)); still(r) end   -- back up out of the floor
         Busy = false
         return KO(plr).Value == true
     end
+
+    -- shared runner: downFn knocks (knifeDown / flameDown), then stomp; loop = again every respawn
     local function runKill(plr, loop, name, downFn)
         if not plr or plr == STAND then return end
         local gen = CmdGen
         Stop()
         Busy, noclip, blocking, KnifeActive = true, true, false, true
+        -- KK.Run = the run that owns the shared state; a run replaced by a newer knife/flame command must
+        -- not reset it on its way out (and must not save the newer run's NaN as the "old" fall height)
         if not KK.Run then KK.OldFall = workspace.FallenPartsDestroyHeight end
-        KK.Run, KK.Safe = gen, loop == true
-        pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
+        KK.Run, KK.Safe, KK.Center = gen, loop == true, nil
+        pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)   -- chasing a void evader can't void-kill us
         local kills = 0
         local uid = plr.UserId
         local ok, err = pcall(function()
@@ -1348,17 +1610,22 @@ do
                     Report(name .. ": couldn't knock " .. plr.Name)
                 end
                 if loop and gen == CmdGen then
+                    -- wait out the corpse until they're back in a fresh character. Still knocked after a
+                    -- MISSED stomp = go straight back and stomp again (old bug: hid up to 30s instead).
+                    -- K.O right after a landed stomp is just the death flag lagging: give it 3s.
                     local t1 = os.clock()
                     while gen == CmdGen and plr.Parent and os.clock() - t1 < 30
                         and (Dead(plr).Value == true or not getRoot(plr)
                             or (landedAt and KO(plr).Value == true and os.clock() - landedAt < 3)) do
                         local r = getRoot(STAND)
-                        if r then hide(r) end
+                        if r then hide(r, plr) end   -- loop = far strafe around the body until they're back
                         rs.Heartbeat:Wait()
                     end
+                    -- we got knocked / died: wait until we're back up (anti-stomp resets us) before retrying
                     while gen == CmdGen and (not getRoot(STAND) or KO(STAND).Value == true or Dead(STAND).Value == true) do
                         rs.Heartbeat:Wait()
                     end
+                    -- target left: go back to the owner and pick them up again if they rejoin (until stop)
                     if gen == CmdGen and not plr.Parent then
                         local Players = game:GetService("Players")
                         Report(name .. ": target left - waiting for them to rejoin")
@@ -1370,19 +1637,19 @@ do
                             back = Players:GetPlayerByUserId(uid)
                         until gen ~= CmdGen or back
                         if back and gen == CmdGen then
-                            plr, TARGET = back, back
+                            plr, TARGET, KK.Center = back, back, nil
                             Report(name .. ": " .. back.Name .. " rejoined - back on them")
                             Stop()
                             Busy, noclip, blocking, KnifeActive = true, true, false, true
                         end
                     end
-                    rs.Heartbeat:Wait()
+                    rs.Heartbeat:Wait()   -- never spin a frame without yielding
                 end
             until not loop or gen ~= CmdGen or not plr.Parent
         end)
         if not ok then warn("[Stand] " .. name .. " error:", err) end
         if KK.Run == gen then
-            KK.Run, KK.Safe = nil, false
+            KK.Run, KK.Safe, KK.Center = nil, false, nil
             FL.Aim = nil
             untie(getRoot(STAND))
             local oldFall = KK.OldFall or -10000
@@ -1391,6 +1658,7 @@ do
         end
         if gen == CmdGen then Summon() end
     end
+    -- normal method as a runKill knock step: same "ko" / "dead" / nil contract as knifeDown
     local function normalDown(plr, gen, timeout)
         KnockDown(plr, timeout)
         if gen ~= CmdGen then return nil end
@@ -1402,6 +1670,10 @@ do
     function KnifeKill(plr, loop) runKill(plr, loop, "knife", knifeDown) end
     function FlameKill(plr, loop) runKill(plr, loop, "flame", flameDown) end
 end
+
+--------------------------------------------------------------------
+-- BUYS
+--------------------------------------------------------------------
 local function owns(name)
     return STAND.Backpack:FindFirstChild(name) ~= nil or (STAND.Character and STAND.Character:FindFirstChild(name) ~= nil)
 end
@@ -1426,13 +1698,14 @@ function BuyWeight()
     end
     Summon()
 end
+-- buy a taco and eat it until it's gone (8s cap)
 function Heal()
     Stop()
     noclip = true
     if not BuyItem("[Taco]", function() return owns("[Taco]") end, 6) then Summon() return end
     local taco = STAND.Backpack:FindFirstChild("[Taco]")
     if taco then
-        pcall(function() taco.GripPos = Vector3.new(0, -10, 0) end)
+        pcall(function() taco.GripPos = Vector3.new(0, -10, 0) end)   -- keep the food out of sight
         taco.Parent = STAND.Character
     end
     Summon()
@@ -1442,6 +1715,7 @@ function Heal()
         if t then pcall(function() t:Activate() end) end
     until not (STAND.Character and STAND.Character:FindFirstChild("[Taco]")) or os.clock() - t0 > 8
 end
+-- buy and wear a mask (hides the stand's name)
 function MaskHide()
     pcall(function() getHumanoid(STAND):UnequipTools() end)
     local function got() return STAND.Backpack:FindFirstChild("[Mask]") ~= nil end
@@ -1454,6 +1728,7 @@ function MaskHide()
         pcall(function() getHumanoid(STAND):UnequipTools() end)
     end
 end
+-- become a cop: click the police Join/Leave pad
 function JoinPolice()
     local jl = workspace:FindFirstChild("Ignored") and workspace.Ignored:FindFirstChild("Join/Leave")
     if not jl then Report("police: Join/Leave pad not found") return end
@@ -1466,6 +1741,8 @@ function JoinPolice()
     Busy = false
     Summon()
 end
+
+-- "tp bank" / "tp john": a PLACES name, else a player's position
 local function placeOrPlayer(arg)
     arg = tostring(arg or ""):lower()
     if PLACES[arg] then return PLACES[arg] end
@@ -1473,9 +1750,15 @@ local function placeOrPlayer(arg)
     local t = p and getTorso(p)
     return t and CFrame.new(t.Position) or nil
 end
+
+--------------------------------------------------------------------
+-- LOOPS (follow / block / anti-stomp / armor / camera)
+--------------------------------------------------------------------
 local function standReady()
     return STAND.Character and getRoot(STAND) and getHumanoid(STAND) and STAND.Character:FindFirstChild("BodyEffects")
 end
+
+-- follow the owner in the Pos slot, keep noclip + the float pad under us
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local r = getRoot(STAND)
@@ -1503,6 +1786,8 @@ rs.Heartbeat:Connect(function()
         float.CFrame = r.CFrame * CFrame.new(0, 30.4, 0)
     end
 end)
+
+-- auto cash drop (1/s; every frame just floods the remote)
 local lastDrop = 0
 rs.Heartbeat:Connect(function()
     if autodrop == true and os.clock() - lastDrop > 1 then
@@ -1510,6 +1795,8 @@ rs.Heartbeat:Connect(function()
         pcall(function() MainEvent:FireServer("DropMoney", "10000") end)
     end
 end)
+
+-- auto armor: rebuy when it drops under 30 (idle only, one buy at a time)
 local ArmorBusy = false
 rs.Heartbeat:Connect(function()
     if AutoArmor ~= true or ArmorBusy or Busy or not standReady() then return end
@@ -1529,6 +1816,9 @@ rs.Heartbeat:Connect(function()
         ArmorBusy = false
     end)
 end)
+
+-- BLOCK while idle (DH can't attack while blocking, so it's released the moment anything starts)
+-- ANTI-STOMP: reset when knocked, or at <=80 hp while idle, so the stand can't be stomped / grabbed
 local lastBlock, lastReset = 0, 0
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
@@ -1545,7 +1835,7 @@ rs.Heartbeat:Connect(function()
     if AntiStomp == true and Dead(STAND).Value ~= true and os.clock() - lastReset > 3 then
         local hum = getHumanoid(STAND)
         local knocked = KO(STAND).Value == true
-        local lowIdle = hum.Health <= 80 and not Busy and not KnifeActive
+        local lowIdle = hum.Health <= 80 and not Busy and not KnifeActive   -- never mid-kill (knock->stomp gap)
         if knocked or lowIdle then
             lastReset = os.clock()
             pcall(function() MainEvent:FireServer("ResetNew") end)
@@ -1553,6 +1843,8 @@ rs.Heartbeat:Connect(function()
         end
     end
 end)
+
+-- camera: spectate TARGET while Viewing, otherwise back on the stand
 rs.Stepped:Connect(function()
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -1563,6 +1855,10 @@ rs.Stepped:Connect(function()
         unViewingreal = false
     end
 end)
+
+--------------------------------------------------------------------
+-- RESPAWN + OWNER LEAVE / REJOIN
+--------------------------------------------------------------------
 local function spawned(char)
     Busy, follow, noclip, vanish = false, false, false, false
     blocking = true
@@ -1571,11 +1867,12 @@ local function spawned(char)
     if r then r.CFrame = VOID end
     Anim.hum = nil
     task.wait(1)
-    if KnifeActive then return end
+    if KnifeActive then return end   -- a knife kill owns the stand; it summons when it's done
     if S.AutoMask == true then pcall(MaskHide) end
     Summon()
 end
 STAND.CharacterAdded:Connect(spawned)
+
 game:GetService("Players").PlayerRemoving:Connect(function(p)
     if p == OWNER then
         Report("owner left - waiting for them to rejoin")
@@ -1594,14 +1891,19 @@ game:GetService("Players").PlayerAdded:Connect(function(p)
         Report("owner back - following " .. p.Name)
     end
 end)
+
+-- OWNER CHAT: only the owner can command (matched by the configured name, so it works mid-rejoin).
+-- Chat goes through the SAME handler as the panel (StandDispatch, defined below).
 do
     local lastMsg, lastMsgAt = nil, 0
     local function onOwnerMessage(speakerName, text)
         if type(text) ~= "string" then return end
         local sp = game:GetService("Players"):FindFirstChild(tostring(speakerName))
         if not sp or sp == STAND or not IsOwnerName(sp) then return end
+        -- chat commands NEED a prefix (.lkill john / !lkill / ;lkill) so normal chat ("run bro",
+        -- "stop it") never cancels a running loop kill
         if not text:match("^%s*[%.!;]") then return end
-        if text == lastMsg and os.clock() - lastMsgAt < 0.5 then return end
+        if text == lastMsg and os.clock() - lastMsgAt < 0.5 then return end   -- same msg from both chat systems
         lastMsg, lastMsgAt = text, os.clock()
         if not (StandDispatch and StandKnows(text)) then return end
         CmdGen = CmdGen + 1
@@ -1623,13 +1925,28 @@ do
         end)
     end)
 end
+
+--==================================================================
+-- FILE COMMAND LISTENER  (controller IPC, no chat needed)
+-- The owner's panel writes "<tick>|RAWLINE" to stand_ctrl.txt on the shared executor, where
+-- RAWLINE is a typed command line just like a chat message ("bring john", "view bob",
+-- "back", "say hi", "tp bank"). We poll it and drive the engine. Chat commands above still work.
+-- FIX: commands now run in their own thread (a long bring/buy no longer freezes the listener, so
+-- "stop" can always interrupt it) and the stand publishes its name so the controller's quick
+-- buttons never target the stand itself.
+--==================================================================
 do
     local FILE   = "stand_ctrl.txt"
+
     local NEED_TARGET = { bring=1, grab=1, view=1, knock=1, kill=1, lkill=1, knife=1, loopknife=1, flame=1, loopflame=1 }
+
+    -- every word this handler accepts = the shared COMMANDS + aliases (chat routes these here too)
     local KNOWN = { grab=1, refresh=1, vanish=1, autoarmor=1 }
     for _, c in ipairs(COMMANDS) do KNOWN[c.name] = 1 end
+    -- moonstand-style short words (full names keep working)
     local ALIAS = { lk="lkill", l="lkill", s="kill", k="kill", d="knock", b="bring", v="view", uv="unview",
         kn="knife", lkn="loopknife", fl="flame", lfl="loopflame", cashdrop="autodrop", dance="emote" }
+    -- "  .LK john " -> "lkill john": strip a leading . ! ; prefix, trailing !, apply the alias
     local function normalize(line)
         line = (line or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("^[%.!;]+", "")
         local first, rest = line:match("^(%S+)(.*)$")
@@ -1644,12 +1961,15 @@ do
         for _, c in ipairs(COMMANDS) do names[#names + 1] = c.name end
         return table.concat(names, ", ")
     end
+
     local function dispatch(line)
         line = normalize(line)
         if #line == 0 then return end
         local words = line:split(" ")
         local cmd = (words[1] or ""):lower():gsub("!+$", "")
         local arg = words[2]
+
+        -- commands whose 2nd word is NOT a player name
         if cmd == "tp" or cmd == "drop" then
             local cf = placeOrPlayer(arg)
             if not cf then Report(cmd .. ": unknown place/player '" .. tostring(arg) .. "'") return end
@@ -1663,7 +1983,7 @@ do
         elseif cmd == "dcash" then pcall(function() MainEvent:FireServer("DropMoney", "10000") end) return
         elseif cmd == "autodrop" then autodrop = (not arg) or (arg:lower() ~= "off"); Report("auto cash drop " .. (autodrop and "on" or "off")) return
         elseif cmd == "emote" then
-            if arg then EmoteMode = arg:lower() ~= "off" else EmoteMode = not EmoteMode end
+            if arg then EmoteMode = arg:lower() ~= "off" else EmoteMode = not EmoteMode end   -- no arg = toggle
             Report("emote mode " .. (EmoteMode and "on" or "off"))
             return
         elseif cmd == "antistomp" then AntiStomp = (not arg) or (arg:lower() ~= "off"); Report("anti-stomp " .. (AntiStomp and "on" or "off")) return
@@ -1671,7 +1991,8 @@ do
         elseif cmd == "rejoin" then game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, STAND) return
         elseif cmd == "leave" then game:Shutdown() return
         end
-        if NEED_TARGET[cmd] and arg and #arg > 0 then
+
+        if NEED_TARGET[cmd] and arg and #arg > 0 then   -- ".mask on" / ".summon x": 2nd word isn't a player
             local p = gplr(arg)
             if p then
                 TARGET = p
@@ -1684,6 +2005,7 @@ do
             return
         end
         Report(cmd .. (TARGET and NEED_TARGET[cmd] and (" -> " .. TARGET.Name) or ""))
+
         if     cmd == "bring" or cmd == "grab" then BringTarget(TARGET)
         elseif cmd == "knock" then
             local gen = CmdGen
@@ -1714,15 +2036,18 @@ do
         elseif cmd == "back" or cmd == "left" or cmd == "right"
             or cmd == "under" or cmd == "under2" or cmd == "fly"
             or cmd == "run"  or cmd == "alt" then
-            Pos = (cmd == "run") and "run" or (cmd:sub(1,1):upper() .. cmd:sub(2))
+            Pos = (cmd == "run") and "run" or (cmd:sub(1,1):upper() .. cmd:sub(2))   -- "back" -> "Back"
         else
             Report("unknown command '" .. cmd .. "' - try: help")
         end
     end
-    StandDispatch = dispatch
+    StandDispatch = dispatch   -- the one command handler (owner chat + panel file both land here)
+
     if not (readfile and isfile and writefile) then
         warn("[Stand] executor lacks readfile/isfile/writefile - controller IPC disabled (chat still works)")
     else
+        -- heartbeat: "name\ntick" every 2s. The panel uses the name to never target the stand and
+        -- the tick to show whether the stand is actually running (green dot).
         task.spawn(function()
             while true do
                 pcall(function() writefile("stand_name.txt", STAND.Name .. "\n" .. tostring(tick())) end)
@@ -1730,6 +2055,10 @@ do
             end
         end)
         Report("online (" .. STAND.Name .. ")")
+        -- skido sync: the panel writes "<tick>|<command>". tick() is the PC's wall clock, shared by
+        -- both clients, so we just run anything stamped after the last one we ran. Nothing is reset,
+        -- so it works whichever account loads first and survives re-executing either side; a command
+        -- left over from before this stand started (StandStartTick) is never replayed.
         task.spawn(function()
             local last = StandStartTick or tick()
             while true do
@@ -1758,4 +2087,8 @@ do
         warn("[Stand] controller IPC ready ("..FILE..")")
     end
 end
-if STAND.Character then task.spawn(spawned, STAND.Character) else Summon() end
+
+--------------------------------------------------------------------
+-- START
+--------------------------------------------------------------------
+if STAND.Character then task.spawn(spawned, STAND.Character) else Summon() end        
