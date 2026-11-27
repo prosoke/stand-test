@@ -12,7 +12,9 @@ getgenv().Settings = {
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
     TieMethod     = 'ref',       -- DEFAULT: rootref tie (PhysicsRepRootRef) on every platform | 'auto' = 'ref'
                                  -- on PC, 'part' on mobile | 'part' = old PhysicsRepRootPart | 'off' = CFrame only
-    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC, 'engine' on mobile.
+    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC, 'raw' on mobile.
+                                 -- 'raw' = plain sethiddenproperty(root, "PhysicsRepRootRef", part): no
+                                 -- setscriptable, no laundered handle - how a normal rootref script writes it.
                                  -- 'hidden' = sethiddenproperty + attribute-laundered handle (PC-verified).
                                  -- 'engine' = setscriptable + assign the RAW part, so Roblox's own setter builds
                                  -- the replication ref (no hand-made handle that a phone executor can mangle
@@ -680,8 +682,10 @@ if TieMethod ~= 'ref' and TieMethod ~= 'part' and TieMethod ~= 'off' then
     TieMethod = IsMobile and 'part' or 'ref'
 end
 TieWrite = tostring(S.TieWrite or 'auto'):lower()
-if TieWrite ~= 'engine' and TieWrite ~= 'hidden' then
-    TieWrite = IsMobile and 'engine' or 'hidden'   -- phones: native setter, never a hand-laundered handle
+if TieWrite ~= 'engine' and TieWrite ~= 'hidden' and TieWrite ~= 'raw' then
+    -- phones: 'raw' = the plain sethiddenproperty(root, "PhysicsRepRootRef", part) a normal script does -
+    -- no setscriptable, no hand-made handle (both are executor tricks a phone executor can get wrong)
+    TieWrite = IsMobile and 'raw' or 'hidden'
 end
 warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite .. (IsMobile and " (mobile)" or ""))
 if IsMobile and TieMethod == 'ref' and TieWrite == 'hidden' then
@@ -1180,8 +1184,13 @@ do
     local function writeRef(myRoot, part, route)
         if not (myRoot and part) then return false end
         KK.Writes = (KK.Writes or 0) + 1
+        route = route or TieWrite
+        if route == 'raw' then
+            -- the plain write: the RAW part straight into sethiddenproperty, nothing else touched
+            return sethiddenproperty ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", part))
+        end
         scriptable(myRoot)
-        if (route or TieWrite) == 'engine' then
+        if route == 'engine' then
             return (pcall(function() myRoot.PhysicsRepRootRef = part end))
         end
         if not sethiddenproperty then return false end
@@ -1798,14 +1807,17 @@ do
     -- BEFORE it starts, so if a phase kicks, the next load toasts that phase. "tietest john 5" = start at 5.
     -- Phases 4/5 run the real tie() / untie() code, only the write route differs.
     --------------------------------------------------------------------
+    -- ORDER = least likely to kick first, so one run gets as far as possible: a kick ends the run, and
+    -- "tietest <name> N" resumes after it. Each tie phase uses the real tie()/untie() with that route.
     local TT = {
         "cframe only, no tie",
-        "launder only (SetAttribute / GetAttribute, nothing written)",
-        "self write (own-root handle once = the untie write, hidden)",
-        "tie target root - hidden (sethiddenproperty), write-once",
-        "tie target root - engine (setscriptable + assignment), write-once",
+        "self write RAW (plain sethiddenproperty, own root, once)",
+        "tie target root - RAW (plain sethiddenproperty, no setscriptable, no handle)",
+        "tie target root - engine (setscriptable + assignment)",
+        "tie target root - hidden (setscriptable + laundered handle = the PC route)",
         "void evade hops, no tie",
     }
+    local TT_ROUTE = { [2] = 'raw', [3] = 'raw', [4] = 'engine', [5] = 'hidden' }
     function TieTest(plr, from)
         if not plr or plr == STAND then return end
         local gen = CmdGen
@@ -1820,7 +1832,7 @@ do
             Report(label)
             Crumb(label)
             TieMethod = 'ref'
-            TieWrite = (i == 5) and 'engine' or 'hidden'
+            TieWrite = TT_ROUTE[i] or 'raw'
             if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end) end
             local t0, writes, okWrites, hopPos, hopAt = os.clock(), 0, 0, nil, 0
             while gen == CmdGen and os.clock() - t0 < 5 and plr.Parent do
@@ -1837,13 +1849,10 @@ do
                         end
                         r.CFrame = CFrame.new(hopPos)
                     else
-                        if i == 2 then
-                            writes = writes + 1
-                            if handle(tRoot) then okWrites = okWrites + 1 end
-                        elseif i == 3 and writes == 0 then
+                        if i == 2 and writes == 0 then
                             writes = 1
-                            if writeRef(r, r, 'hidden') then okWrites = 1 end
-                        elseif i == 4 or i == 5 then
+                            if writeRef(r, r, 'raw') then okWrites = 1 end
+                        elseif i >= 3 and i <= 5 then
                             local w0 = KK.Writes or 0
                             tie(r, tRoot)                      -- the real tie(): writes once + every TieRefresh s
                             if (KK.Writes or 0) > w0 then
