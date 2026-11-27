@@ -678,6 +678,28 @@ Busy = false     -- a utility routine (carry / shop / tp) owns the stand's posit
 --------------------------------------------------------------------
 local NOFLAG = { Value = false }
 function getRoot(v) local c = v and v.Character return c and c:FindFirstChild("HumanoidRootPart") end
+-- SANE TARGET (2026-11-28): a desync / anti-aim target can hold a NaN or absurd position / velocity on our
+-- client. The tie replicates us RELATIVE to that part and every kill loop sets our CFrame from it, so a broken
+-- value goes straight into the stand's own replication = "There was a problem sending data" (the same way the
+-- old 1e29 void kicked the phone). Never tie to / position from such a part; hide until it reads sane again.
+local SANE_POS, SANE_VEL = 100000, 5000
+function SanePart(p)
+    if not p then return false end
+    local ok, pos, vel = pcall(function() return p.Position, p.AssemblyLinearVelocity end)
+    if not ok or not pos then return false end
+    if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then return false end
+    if math.abs(pos.X) > SANE_POS or math.abs(pos.Y) > SANE_POS or math.abs(pos.Z) > SANE_POS then return false end
+    if vel and (vel.Magnitude ~= vel.Magnitude or vel.Magnitude > SANE_VEL) then return false end
+    return true
+end
+local insaneAt = 0
+function InsaneNote(p)
+    if os.clock() - insaneAt < 5 then return end
+    insaneAt = os.clock()
+    local who = p and p.Parent and p.Parent.Name or "target"
+    warn("[Stand] " .. who .. " has a broken position/velocity (desync?) - not tying, holding off")
+    Report(who .. " looks desynced - holding off (no tie)")
+end
 function getTorso(v) local c = v and v.Character return c and (c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso") or c:FindFirstChild("HumanoidRootPart")) end
 function getHumanoid(v) local c = v and v.Character return c and c:FindFirstChildOfClass("Humanoid") end
 local function bodyFlag(v, name)
@@ -1044,7 +1066,7 @@ function CarryTo(plr, dest)
             return false
         end
         local torso, r = getTorso(plr), getRoot(STAND)
-        if torso and r then
+        if torso and r and SanePart(torso) then
             r.CFrame = CFrame.new(torso.Position + Vector3.new(0, 3.5, 0))
             r.AssemblyLinearVelocity = Vector3.zero
         end
@@ -1209,6 +1231,7 @@ do
         -- dangling replication root). Untie on the FIRST anchored frame: holding a tie through an anchor
         -- (tried 2026-11-27 with a 0.3s hold) came back with "There was a problem sending data".
         if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
+        if not SanePart(part) then InsaneNote(part) untie(myRoot) return end
         local now = os.clock()
         local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
         -- WRITE GATE - throttled on the ATTEMPT, not on success. A genuinely new tie target writes at
@@ -1325,7 +1348,7 @@ do
             extraTap(3)
             if not KK.Pin then return end
             local tRoot, r = KK.PinRoot, getRoot(STAND)
-            if tRoot and tRoot.Parent and r then r.CFrame = attachCF(tRoot); still(r) end
+            if tRoot and tRoot.Parent and r and SanePart(tRoot) then r.CFrame = attachCF(tRoot); still(r) end
         end)
         while gen == CmdGen and os.clock() - t0 < timeout and plr.Parent do
             rs.Heartbeat:Wait()
@@ -1337,7 +1360,7 @@ do
             if alive and KO(plr).Value == true then result = "ko" break end
             if sawAlive and not alive and Dead(plr).Value == true then result = "dead" break end
             if r then
-                if not alive or shielded(plr) then
+                if not alive or shielded(plr) or not SanePart(tRoot) then
                     hide(r, plr)                         -- not killable yet: void (once) / void evade (loop)
                 else
                     sawAlive = true
@@ -1357,7 +1380,7 @@ do
                     end
                     r = getRoot(STAND)
                     tRoot = getRoot(plr)
-                    if r and tRoot and gen == CmdGen then
+                    if r and tRoot and gen == CmdGen and SanePart(tRoot) then
                         tie(r, tRoot)
                         r.CFrame = attachCF(tRoot); still(r)
                         KK.PinRoot, KK.Pin = tRoot, true
@@ -1426,6 +1449,7 @@ do
             if (upAt and now - upAt >= 0.4) or KO(STAND).Value == true then break end   -- they got up / we're down
             Busy, follow, noclip, blocking = true, false, true, false
             local body, r = knockedBody(vc), getRoot(STAND)
+            if body and r and not SanePart(body) then InsaneNote(body) untie(r) body = nil end
             if body and r then
                 tie(r, body)
                 r.CFrame = CFrame.new(body.Position + Vector3.new(0, STOMP_UP, 0))
@@ -1592,7 +1616,7 @@ do
                     BuyItem("[Flamethrower Ammo]", nil, 6, FL.AmmoClicks)
                     FL.EmptySince, FL.LastReload = nil, 0
                     Busy = true
-                elseif not alive or shielded(plr) then
+                elseif not alive or shielded(plr) or not SanePart(tRoot) then
                     holdFire(true); hide(r, plr)         -- not killable yet: void / void evade, mag topped up
                     topUp(f, hum)
                 else
@@ -1650,7 +1674,7 @@ do
     local function nkPin()   -- one full attach write from the target's LIVE root
         if not NK.Pin then return end
         local tRoot, tHum, r = NK.PinRoot, NK.PinHum, getRoot(STAND)
-        if not (r and tRoot and tRoot.Parent and tHum and tHum.Health > 0) then return end
+        if not (r and tRoot and tRoot.Parent and tHum and tHum.Health > 0 and SanePart(tRoot)) then return end
         tie(r, tRoot)
         r.CFrame = underCF(tRoot, tHum)
         still(r)
@@ -1683,7 +1707,7 @@ do
             Busy, follow, noclip, blocking = true, false, true, false   -- noclip = floor can't shove us
             local r, tRoot, tHum = getRoot(STAND), getRoot(plr), getHumanoid(plr)
             if r then
-                if not (tRoot and tHum and tHum.Health > 0) or shielded(plr) then
+                if not (tRoot and tHum and tHum.Health > 0) or shielded(plr) or not SanePart(tRoot) then
                     hide(r, plr)                              -- not hittable yet: void (once) / void evade (loop)
                 else
                     local f = fists()
