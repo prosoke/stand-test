@@ -10,7 +10,7 @@ getgenv().Settings = {
     FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+    TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
@@ -1240,6 +1240,8 @@ do
         end
     end
 
+    StandTie, StandUntie = tie, untie   -- the follow loop (outside this block) ties to the owner with these
+
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
     local function isKnife(t) return t:IsA("Tool") and t.Name:lower():find("knife") ~= nil end
     local function heldKnife()
@@ -1939,11 +1941,24 @@ local function standReady()
     return STAND.Character and getRoot(STAND) and getHumanoid(STAND) and STAND.Character:FindFirstChild("BodyEffects")
 end
 
--- follow the owner in the Pos slot, keep noclip + the float pad under us
+-- follow the owner in the Pos slot, keep noclip + the float pad under us.
+-- TIE FOLLOW: while following in a normal slot the stand is also rootref-tied to the owner's root (same
+-- tie() as the kills: hidden write, ~1 write/s, auto-untie if the owner's body leaves), so it replicates
+-- glued to the owner with no lag. Random far slots (run / Alt) and vanish stay CFrame-only. FollowTied =
+-- the tie is ours; once a kill / carry takes over (Busy) its own tie() replaces it, so we never untie theirs.
+local FollowTied = false
 rs.Heartbeat:Connect(function()
     if not standReady() then return end
     local r = getRoot(STAND)
     local oRoot = getRoot(OWNER)
+    local wantTie = follow == true and not Busy and oRoot ~= nil and not vanish and Pos ~= "run" and Pos ~= "Alt"
+    if wantTie and StandTie then
+        StandTie(r, oRoot)
+        FollowTied = true
+    elseif FollowTied then
+        FollowTied = false
+        if not Busy and StandUntie then StandUntie(r) end
+    end
     if follow == true and not Busy and oRoot then
         local slot = SLOTS[Pos]
         if Pos == "run" then slot = CFrame.new(math.random(-500, 500), 2, math.random(-500, 500))
