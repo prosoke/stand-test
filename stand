@@ -12,13 +12,11 @@ getgenv().Settings = {
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
     TieMethod     = 'ref',       -- DEFAULT: rootref tie (PhysicsRepRootRef) on every platform | 'auto' = 'ref'
                                  -- on PC, 'part' on mobile | 'part' = old PhysicsRepRootPart | 'off' = CFrame only
-    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC, 'raw' on mobile.
-                                 -- 'raw' = plain sethiddenproperty(root, "PhysicsRepRootRef", part): no
-                                 -- setscriptable, no laundered handle - how a normal rootref script writes it.
-                                 -- 'hidden' = sethiddenproperty + attribute-laundered handle (PC-verified).
-                                 -- 'engine' = setscriptable + assign the RAW part, so Roblox's own setter builds
-                                 -- the replication ref (no hand-made handle that a phone executor can mangle
-                                 -- into "There was a problem sending data"). "tietest <name>" checks a device.
+    TieWrite      = 'auto',      -- how the ref is written. 'auto' (default) = 'hidden' on PC AND mobile.
+                                 -- 'hidden' = setscriptable + sethiddenproperty with an attribute-laundered
+                                 -- handle: the only route that really ties (PC-verified, phone tietest passed).
+                                 -- 'raw' (plain sethiddenproperty with the part) / 'engine' (setscriptable +
+                                 -- assignment): no kick on the phone but no tie either. "tietest <name>" checks.
     TieRefresh    = 1,           -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
@@ -683,14 +681,12 @@ if TieMethod ~= 'ref' and TieMethod ~= 'part' and TieMethod ~= 'off' then
 end
 TieWrite = tostring(S.TieWrite or 'auto'):lower()
 if TieWrite ~= 'engine' and TieWrite ~= 'hidden' and TieWrite ~= 'raw' then
-    -- phones: 'raw' = the plain sethiddenproperty(root, "PhysicsRepRootRef", part) a normal script does -
-    -- no setscriptable, no hand-made handle (both are executor tricks a phone executor can get wrong)
-    TieWrite = IsMobile and 'raw' or 'hidden'
+    -- 'hidden' everywhere: phone tietest 2026-11-27 = all 6 phases passed with NO kick, and ONLY the
+    -- hidden route (setscriptable + laundered handle) actually tied; 'raw' and 'engine' were accepted
+    -- but did nothing (plain CFrame follow)
+    TieWrite = 'hidden'
 end
 warn("[Stand] tie: " .. TieMethod .. " / " .. TieWrite .. (IsMobile and " (mobile)" or ""))
-if IsMobile and TieMethod == 'ref' and TieWrite == 'hidden' then
-    warn("[Stand] mobile + 'hidden' ref write - this is the combo that kicked phones; TieWrite 'engine' avoids it")
-end
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
