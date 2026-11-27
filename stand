@@ -5,12 +5,12 @@ getgenv().Settings = {
     AntiStomp    = true,        -- reset when knocked so the stand can't be stomped / grabbed / bagged
     Emote         = false,       -- start in emote mode ("emote on|off" toggles it live)
     EmoteId       = 137057022541237,   -- catalog emote to force (Passinho do Jamal - BEST OG)
-    AutoMask      = true,        -- buy + wear a mask on every spawn
+    AutoMask      = false,        -- buy + wear a mask on every spawn
     AutoArmor     = false,       -- rebuy armor when it drops ("armor on|off")
-    FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
+    FPSCAP        = false,        -- true = cap the stand at 30 fps, a number = that cap, false = off
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
-    TieRefresh    = 0.5,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
+    TieRefresh    = 1,         -- seconds between re-writes of an UNCHANGED tie (a new target / new body is
                                  -- written at once). 0 = rewrite on every call (old behaviour: 3x per frame)
     EvadeHeight   = 15000,       -- loop kill modes: void evade altitude (Revenant default; +0-3000 random)
     EvadeRange    = 60000,       -- loop kill modes: random hop area, +- studs on X/Z
@@ -1121,8 +1121,7 @@ do
     -- frame in the knock loop (Stepped + Heartbeat + deferred), ~180 writes/s, each also re-running
     -- setscriptable. Now: one handle per part (cached), setscriptable once per root, and the property is only
     -- written when the tie target changes, re-asserted every TieRefresh s while it stays the same.
-    local TIE_REFRESH = tonumber(S.TieRefresh) or 0.5
-    local ANCHOR_HOLD = 0.3   -- keep a held tie through a target anchor this long before letting go
+    local TIE_REFRESH = tonumber(S.TieRefresh) or 1
     local holder = Instance.new("Folder")
     local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)
@@ -1168,21 +1167,11 @@ do
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
-        -- never tie to a part that's left the world (a ref to a removed part is a dangling replication root)
-        if not part:IsDescendantOf(workspace) then untie(myRoot) return end
+        -- never tie to an anchored part or one that's left the world (a ref to a removed part is a
+        -- dangling replication root). Untie on the FIRST anchored frame: holding a tie through an anchor
+        -- (tried 2026-11-27 with a 0.3s hold) came back with "There was a problem sending data".
+        if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
         local now = os.clock()
-        -- ANCHORED: never WRITE a tie to an anchored part (tying to a knocked, anchored root froze our
-        -- replication). But DH anchors roots for a frame or two in some states, and the old code untied on
-        -- the first anchored frame and re-tied on the next = the visible "unties from the target" flicker
-        -- (+2 writes each time). Now a tie we already hold on this part is KEPT through a short anchor and
-        -- only dropped if the part stays anchored past ANCHOR_HOLD.
-        if part.Anchored then
-            if KK.AnchorPart ~= part then KK.AnchorPart, KK.AnchorSince = part, now end
-            local holding = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
-            if not holding or now - KK.AnchorSince > ANCHOR_HOLD then untie(myRoot) end
-            return
-        end
-        KK.AnchorPart = nil
         local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
         -- WRITE GATE - throttled on the ATTEMPT, not on success. A genuinely new tie target writes at
         -- once; after that, 'ref' re-writes at most once per TieRefresh s whether the last write
