@@ -3,7 +3,7 @@ getgenv().Settings = {
     AutoMask      = true,        -- buy + wear a mask on every spawn
     Emote         = false,       -- start in emote mode ("emote on|off" toggles it live)
     EmoteId       = 137057022541237,   -- catalog emote to force (Passinho do Jamal)
-    FPSCAP        = true,        -- true = cap the stand at 30 fps, a number = that cap, false = off
+    FPSCAP        = false,       -- false = UNCAPPED fps, true = cap at 30, a number = that cap
     LowGraphics   = false,       -- strip textures / effects on the stand's client
     Hidescreen    = false,       -- turn 3D rendering off on the stand's client
 }
@@ -23,6 +23,7 @@ local COMMANDS = {
     { name="loopknife", arg="player", desc="knife kill every respawn until stop" },
     { name="flame",    arg="player", desc="flamethrower kill the target (knock + stomp)" },
     { name="loopflame", arg="player", desc="flame kill every respawn until stop" },
+    { name="tietest",  arg="player", desc="test the tie step by step: tietest <name> [start phase 1-6]" },
     { name="view",     arg="player", desc="spectate a target" },
     { name="unview",                 desc="stop spectating" },
     { name="stop",                  desc="stop everything, back to you" },
@@ -547,10 +548,9 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- THE TIE (fixed, not a setting): the working build's tie (...-2026-11-27-pre-strip.lua) restored - cached
--- laundered handle + sethiddenproperty(PhysicsRepRootRef), new target at once, re-sent every 1s. See TIE in the kill engine.
+-- THE TIE (fixed, not a setting): pure PhysicsRepRootRef write, only on target change - see TIE in the kill engine.
 TieMethod, TieWrite = 'ref', 'hidden'
-warn("[Stand] tie: rootref / working-build tie (1s)")
+warn("[Stand] tie: rootref / frozen-target fix + tietest / fps uncapped")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -748,7 +748,7 @@ end)
 -- CLIENT SETUP (fps, graphics, void pad, float pad)
 --------------------------------------------------------------------
 StandFps = (S.FPSCAP == true and 30) or tonumber(S.FPSCAP) or nil
-if StandFps and setfpscap then pcall(setfpscap, StandFps) end
+if setfpscap then pcall(setfpscap, StandFps or 999) end   -- FPSCAP false = uncapped (999)
 if S.Hidescreen == true then pcall(function() rs:Set3dRenderingEnabled(false) end) end
 if S.LowGraphics == true then
     pcall(function()
@@ -1100,99 +1100,96 @@ do
     -- float range. Nobody can reach it, and the fast long hops can't be tracked or led.
     local EVADE = { Height = 15000, Jitter = 3000, Range = 60000, Hop = 0.12 }
 
-    -- TIE = the WORKING BUILD's tie, restored line for line (2026-11-28, user: "restore it").
-    -- Source: stand_lockerx.backup-2026-11-27-pre-strip.lua = the build the user confirmed in game
-    -- (tietest passed, ties worked, no "problem sending data"). Only the dead 'raw'/'engine' test routes
-    -- are left out; the write is the 'hidden' route it always used:
-    --   * setscriptable once per root, ONE cached attribute-laundered handle per part, sethiddenproperty
-    --   * new target -> write at once; same target -> re-write every TIE_REFRESH (1s, the working value)
-    --   * gated on the ATTEMPT, not success (a failed write can't re-fire every call = the old 180/s storm)
-    --   * untie = immediate write of our own-root handle (nil is rejected)
-    --   * never tie to an anchored part or one outside workspace; AncestryChanged watcher unties the moment
-    --     the tied part leaves the world (target died / reset / left)
-    -- The 2026-11-28 send caps (stomp 5/s, tools 10/s, shared 15/s budget) are kept - they're separate.
-    local TIE_REFRESH = 1
+    -- TIE = REF TIE (2026-11-28): the PhysicsRepRootRef write only when the target part (or our own root)
+    -- changes - no refresh timer.
+    --   tie   = setscriptable + attribute-laundered handle + sethiddenproperty.
+    --   untie = one write of our own-root handle (nil is rejected), only if tied.
+    --
+    -- FROZEN TARGET FIX (2026-11-28): the old check was only `part.Anchored`, so:
+    --   * a target whose root is anchored (server freeze / knocked) got NO tie at all, and
+    --   * a target whose root is unanchored but WELDED to something anchored (seat, carry, frozen rig) passed
+    --     the check, so we tied into an anchored ASSEMBLY = our replication froze (stand stuck in place on
+    --     everyone else's screen while our client showed it glued).
+    -- Now tie() checks the whole assembly (AssemblyRootPart.Anchored) and, when the given part is frozen,
+    -- ties to the first free torso / head part of the same character instead. No free part at all = the
+    -- whole body is frozen = it isn't moving, so no tie: the per-frame CFrame alone holds the spot.
+    -- Also: a FAILED write is retried (max 1/s - it used to be marked tied and never retried = no attach),
+    -- the humanoid is PlatformStand-locked while tied (the verified tie + CFrame + still + PlatformStand
+    -- combo), and a Heartbeat guard unties the moment the tied part dies / leaves / gets frozen, instead of
+    -- leaving a dangling ref until the kill loop calls tie() again.
     local holder = Instance.new("Folder")
-    local hcache = setmetatable({}, { __mode = "k" })
-    local function handle(part)
-        if not part then return nil end
-        local c = hcache[part]
-        if c then return c end
-        if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
-        local v = holder:GetAttribute("r")
-        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
-        return nil
-    end
-    local function scriptable(myRoot)
-        if KK.ScriptRoot == myRoot then return end
-        KK.ScriptRoot = myRoot
-        pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
-    end
+    KK.Route = nil   -- tietest only: 'raw' | 'engine' override; nil = the real 'hidden' write
     local function writeRef(myRoot, part)
         if not (myRoot and part) then return false end
-        scriptable(myRoot)
+        KK.Writes = (KK.Writes or 0) + 1
+        local route = KK.Route
+        if route == 'raw' then   -- plain sethiddenproperty with the raw part, nothing else
+            return sethiddenproperty ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", part))
+        end
+        pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
+        if route == 'engine' then   -- the game's own setter builds the InstanceRef
+            return (pcall(function() myRoot.PhysicsRepRootRef = part end))
+        end
         if not sethiddenproperty then return false end
-        local h = handle(part)
-        return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        if not pcall(function() holder:SetAttribute("r", part) end) then return false end
+        local h = holder:GetAttribute("r")
+        if h == nil then return false end
+        return (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+    end
+    -- a part we may tie to: in the world, not anchored, and its whole assembly not anchored
+    local function freePart(p)
+        if not (p and p:IsA("BasePart") and p:IsDescendantOf(workspace)) or p.Anchored then return false end
+        local a = p.AssemblyRootPart
+        return not (a and a.Anchored)
+    end
+    local TIE_ALT = { "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso", "Head" }
+    local function tiePart(part)
+        if freePart(part) then return part end
+        local c = part and part.Parent
+        if not c then return nil end
+        for _, n in ipairs(TIE_ALT) do
+            local p = c:FindFirstChild(n)
+            if p ~= part and freePart(p) and SanePart(p) then return p end
+        end
+        return nil
+    end
+    local function lockHum(myRoot)
+        local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
+        if not hum or KK.LockedHum == hum then return end
+        KK.LockedHum = hum
+        pcall(function() hum.PlatformStand = true end)
+    end
+    local function unlockHum()
+        local hum = KK.LockedHum
+        if not hum then return end
+        KK.LockedHum = nil
+        pcall(function() hum.PlatformStand = false end)
     end
     local function untie(myRoot)
-        if KK.LockedHum then
-            local hum = KK.LockedHum
-            KK.LockedHum = nil
-            pcall(function()
-                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-                hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
-                hum.PlatformStand = false
-            end)
-        end
-        if KK.TieWatch then KK.TieWatch:Disconnect() KK.TieWatch = nil end
-        KK.TieAttemptTo, KK.TieAttemptRoot = nil, nil   -- a later re-tie to this same part writes at once
+        unlockHum()
+        KK.TieFailAt = nil
         if not KK.Tied then return end
         KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
-        if not myRoot then return end
-        Crumb("untie (own-root handle, hidden)")
-        writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
+        if myRoot and myRoot.Parent then writeRef(myRoot, myRoot) end
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
-        -- never tie to an anchored part or one that's left the world (a ref to a removed part is a
-        -- dangling replication root)
-        if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
-        local now = os.clock()
-        local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
-        local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
-        if attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH then
-            if not same then
-                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, hidden)")
-            end
-            KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
-            local ok = writeRef(myRoot, part)
-            if ok then
-                KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
-                if not same then
-                    -- untie the moment the tied part leaves the world (target died / reset / left),
-                    -- instead of waiting for the kill loop to notice
-                    if KK.TieWatch then KK.TieWatch:Disconnect() end
-                    KK.TieWatch = part.AncestryChanged:Connect(function()
-                        if KK.TiedTo == part and not part:IsDescendantOf(workspace) then
-                            untie(KK.TieRoot)
-                        end
-                    end)
-                end
-            end
-        end
-        local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
-        if hum then
-            if KK.LockedHum ~= hum then
-                pcall(function()
-                    hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-                    hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
-                end)
-                KK.LockedHum = hum
-            end
-            hum.PlatformStand = true
+        local p = tiePart(part)
+        if not p then untie(myRoot) return end   -- whole body frozen: CFrame only
+        lockHum(myRoot)
+        if KK.Tied and KK.TiedTo == p and KK.TieRoot == myRoot then return end   -- already tied: no write
+        -- a write that failed for THIS part/root is retried at most once a second (never a storm)
+        if KK.TieFailAt and KK.TieFailTo == p and KK.TieFailRoot == myRoot and os.clock() - KK.TieFailAt < 1 then return end
+        if writeRef(myRoot, p) then
+            KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieFailAt = true, p, myRoot, nil
+        else
+            KK.TieFailAt, KK.TieFailTo, KK.TieFailRoot = os.clock(), p, myRoot
         end
     end
+    -- dangling / frozen guard: one untie write the moment the tied part stops being tie-able
+    rs.Heartbeat:Connect(function()
+        if KK.Tied and not freePart(KK.TiedTo) then untie(KK.TieRoot) end
+    end)
 
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
     local function isKnife(t) return t:IsA("Tool") and t.Name:lower():find("knife") ~= nil end
@@ -1738,6 +1735,100 @@ do
 
     function KnifeKill(plr, loop) runKill(plr, loop, "knife", knifeDown) end
     function FlameKill(plr, loop) runKill(plr, loop, "flame", flameDown) end
+
+    --------------------------------------------------------------------
+    -- TIETEST <name> [from] (restored 2026-11-28): find which tie step kicks / doesn't attach. Each phase
+    -- holds 5s 4 studs behind the target (no attacking) and is written to stand_crumb.txt BEFORE it starts,
+    -- so if a phase kicks, the next load toasts that phase. "tietest john 5" = start at phase 5.
+    -- Phases 3-5 run the real tie() / untie() (frozen-target fallback included); only the write route
+    -- differs. Report per tie phase: accepted/attempted writes, the part it tied to, and the readback.
+    --------------------------------------------------------------------
+    local TT = {
+        "cframe only, no tie",
+        "self write (own-root handle, once)",
+        "tie target - RAW (plain sethiddenproperty)",
+        "tie target - engine (setscriptable + assignment)",
+        "tie target - hidden (the real tie)",
+        "void evade hops, no tie",
+    }
+    local TT_ROUTE = { [3] = 'raw', [4] = 'engine' }
+    local function readback(r, part)
+        if not gethiddenproperty then return "no gethiddenproperty" end
+        local ok, held = pcall(gethiddenproperty, r, "PhysicsRepRootRef")
+        if not ok then return "read error" end
+        if held == nil or tostring(held) == "nil" then return "EMPTY" end
+        return (held == part and "=target") or (held == r and "=SELF") or tostring(held)
+    end
+    function TieTest(plr, from)
+        if not plr or plr == STAND then return end
+        local gen = CmdGen
+        Stop()
+        Busy, noclip = true, true
+        local oldFall = workspace.FallenPartsDestroyHeight
+        local passed, notes = 0, {}
+        local first = math.max(1, math.min(#TT, math.floor(tonumber(from) or 1)))
+        for i = first, #TT do
+            if gen ~= CmdGen or not plr.Parent then break end
+            local label = "tietest " .. i .. "/" .. #TT .. ": " .. TT[i]
+            Report(label)
+            Crumb(label)
+            KK.Route = TT_ROUTE[i]
+            if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end) end
+            local t0, writes, okWrites, hopPos, hopAt, froze, rb = os.clock(), 0, 0, nil, 0, false, nil
+            while gen == CmdGen and os.clock() - t0 < 5 and plr.Parent do
+                rs.Heartbeat:Wait()
+                Busy, follow, noclip = true, false, true
+                local r, tRoot = getRoot(STAND), getRoot(plr)
+                if r and tRoot and SanePart(tRoot) then
+                    if i == 6 then
+                        local now = os.clock()
+                        if not hopPos or now >= hopAt then
+                            hopPos = Vector3.new(math.random(-EVADE.Range, EVADE.Range),
+                                EVADE.Height + math.random(0, EVADE.Jitter), math.random(-EVADE.Range, EVADE.Range))
+                            hopAt = now + EVADE.Hop
+                        end
+                        r.CFrame = CFrame.new(hopPos)
+                    else
+                        if i == 2 and writes == 0 then
+                            writes = 1
+                            if writeRef(r, r) then okWrites = 1 end
+                        elseif i >= 3 and i <= 5 then
+                            if not freePart(tRoot) then froze = true end
+                            local w0 = KK.Writes or 0
+                            tie(r, tRoot)
+                            if (KK.Writes or 0) > w0 then
+                                writes = writes + 1
+                                if KK.Tied then
+                                    okWrites = okWrites + 1
+                                    rb = KK.TiedTo.Name .. " " .. readback(r, KK.TiedTo)
+                                end
+                            end
+                        end
+                        r.CFrame = tRoot.CFrame * CFrame.new(0, 0, 4)
+                    end
+                    still(r)
+                end
+            end
+            untie(getRoot(STAND))
+            KK.Route = nil
+            if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = oldFall end) end
+            if gen ~= CmdGen or not plr.Parent then break end
+            passed = i
+            if writes > 0 or froze then
+                notes[#notes + 1] = i .. ":" .. okWrites .. "/" .. writes .. (rb and (" " .. rb) or "")
+                    .. (froze and " (target frozen)" or "")
+            end
+            task.wait(1)   -- gap so a late kick still lands on THIS phase's crumb
+        end
+        KK.Route = nil
+        Busy = false
+        Crumb("idle")
+        local acc = #notes > 0 and (" | writes " .. table.concat(notes, ", ")) or ""
+        if passed == #TT then Report("tietest: all " .. #TT .. " phases passed, no kick" .. acc)
+        else Report("tietest: stopped after phase " .. passed .. acc) end
+        warn("[Stand] tietest done: passed " .. passed .. acc)
+        if gen == CmdGen then Summon() end
+    end
 end
 
 --------------------------------------------------------------------
@@ -1937,7 +2028,7 @@ end
 do
     local FILE   = "stand_ctrl.txt"
 
-    local NEED_TARGET = { bring=1, view=1, knock=1, kill=1, lkill=1, knife=1, loopknife=1, flame=1, loopflame=1 }
+    local NEED_TARGET = { bring=1, view=1, knock=1, kill=1, lkill=1, knife=1, loopknife=1, flame=1, loopflame=1, tietest=1 }
 
     -- every word this handler accepts = the shared COMMANDS + aliases (chat routes these here too)
     local KNOWN = {}
@@ -2010,6 +2101,7 @@ do
                 Report(ok and ("knock: knocked " .. TARGET.Name) or ("knock: couldn't knock " .. TARGET.Name))
                 Summon()
             end
+        elseif cmd == "tietest"   then TieTest(TARGET, words[3])
         elseif cmd == "kill"      then NormalKill(TARGET, false)
         elseif cmd == "lkill"     then NormalKill(TARGET, true)
         elseif cmd == "knife"     then KnifeKill(TARGET, false)
