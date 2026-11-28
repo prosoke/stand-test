@@ -550,7 +550,7 @@ getgenv().StandLoaded = true
 local S = getgenv().Settings or {}
 -- THE TIE (fixed, not a setting): pure PhysicsRepRootRef write, only on target change - see TIE in the kill engine.
 TieMethod, TieWrite = 'ref', 'hidden'
-warn("[Stand] tie: rootref / frozen-target fix + tietest / fps uncapped")
+warn("[Stand] tie: rootref / frozen-target fix + tietest v2 / fps uncapped")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1745,7 +1745,7 @@ do
     --------------------------------------------------------------------
     local TT = {
         "cframe only, no tie",
-        "self write (own-root handle, once)",
+        "tie 2.5s then untie (the real untie write)",
         "tie target - RAW (plain sethiddenproperty)",
         "tie target - engine (setscriptable + assignment)",
         "tie target - hidden (the real tie)",
@@ -1789,9 +1789,34 @@ do
                         end
                         r.CFrame = CFrame.new(hopPos)
                     else
-                        if i == 2 and writes == 0 then
-                            writes = 1
-                            if writeRef(r, r) then okWrites = 1 end
+                        -- phase 2 used to write our OWN root into an EMPTY PhysicsRepRootRef (never tied
+                        -- first) = kicked the phone with "error sending data" (2026-11-28). The stand never
+                        -- does that: untie() only writes when already tied. So phase 2 now tests the real
+                        -- path: tie the target 2.5s, then untie() (tied -> own-root handle), hold 2.5s.
+                        if i == 2 then
+                            if not freePart(tRoot) then froze = true end
+                            if os.clock() - t0 < 2.5 then
+                                local w0 = KK.Writes or 0
+                                tie(r, tRoot)
+                                if (KK.Writes or 0) > w0 then
+                                    writes = writes + 1
+                                    if KK.Tied then
+                                        okWrites = okWrites + 1
+                                        rb = KK.TiedTo.Name .. " " .. readback(r, KK.TiedTo)
+                                        Crumb(label .. " - tied")
+                                    end
+                                end
+                            elseif KK.Tied then
+                                Crumb(label .. " - untie write")
+                                local w0 = KK.Writes or 0
+                                untie(r)
+                                local u = readback(r, nil)
+                                if (KK.Writes or 0) > w0 then
+                                    writes = writes + 1
+                                    if u == "=SELF" then okWrites = okWrites + 1 end
+                                end
+                                rb = (rb or "") .. " | untie " .. u
+                            end
                         elseif i >= 3 and i <= 5 then
                             if not freePart(tRoot) then froze = true end
                             local w0 = KK.Writes or 0
