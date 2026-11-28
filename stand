@@ -547,10 +547,10 @@ end
 getgenv().StandLoaded = true
 
 local S = getgenv().Settings or {}
--- THE TIE (fixed, not a setting): Revenant's "dh" write (setscriptable + sethiddenproperty(PhysicsRepRootRef,
--- freshly laundered handle)), sent at most 4x/s - see TIE inside the kill engine.
-TieMethod, TieWrite = 'ref', 'capped'
-warn("[Stand] tie: rootref / capped (2 writes/s)")
+-- THE TIE (fixed, not a setting): the working build's tie (...-2026-11-27-pre-strip.lua) restored - cached
+-- laundered handle + sethiddenproperty(PhysicsRepRootRef), new target at once, re-sent every 1s. See TIE in the kill engine.
+TieMethod, TieWrite = 'ref', 'hidden'
+warn("[Stand] tie: rootref / working-build tie (1s)")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -1100,112 +1100,98 @@ do
     -- float range. Nobody can reach it, and the fast long hops can't be tracked or led.
     local EVADE = { Height = 15000, Jitter = 3000, Range = 60000, Hop = 0.12 }
 
-    -- TIE (2026-11-28, "problem sending data" kick with the tie on): every PhysicsRepRootRef write is a
-    -- property packet to the server. The kill loops call tie() from Stepped + Heartbeat + task.defer =
-    -- 3x a frame, and the old Revenant-exact tie WROTE on every one of those calls (~180 writes/s, plus
-    -- a raw untie write on every call while the target's root was anchored) = the flood that kicks.
-    -- Same Revenant "dh" write (setscriptable + fresh attribute-laundered handle -> sethiddenproperty),
-    -- but only SENT when it has to be:
-    --   * new target part / new own root -> write (once WRITE_GAP has passed since the last write)
-    --   * same target                    -> re-assert once every TIE_REFRESH s, nothing in between
-    --   * anchored target part           -> untie ONCE (if tied), never a write per call
-    --   * untie                          -> only if tied, ALWAYS at once (never delayed - see below)
-    -- => tie writes capped at 1/WRITE_GAP = 2/s from every source; each untie follows a tie.
-    -- tie() still zeroes momentum + locks the humanoid every call (local only, no packets).
-    local TIE_REFRESH, WRITE_GAP = 0.5, 0.5   -- user 2026-11-28: everything on the tie at 0.5s
-    KK.WriteAt, KK.TieRoot, KK.TieWatch = -1e9, nil, nil
-    local holder = Instance.new("Folder")   -- unparented holder for the launder attribute
-    local function refHandle(part)
-        local ok = pcall(function() holder:SetAttribute("r", part) end)
-        if not ok then return nil end       -- this build doesn't allow Instance attributes
+    -- TIE = the WORKING BUILD's tie, restored line for line (2026-11-28, user: "restore it").
+    -- Source: stand_lockerx.backup-2026-11-27-pre-strip.lua = the build the user confirmed in game
+    -- (tietest passed, ties worked, no "problem sending data"). Only the dead 'raw'/'engine' test routes
+    -- are left out; the write is the 'hidden' route it always used:
+    --   * setscriptable once per root, ONE cached attribute-laundered handle per part, sethiddenproperty
+    --   * new target -> write at once; same target -> re-write every TIE_REFRESH (1s, the working value)
+    --   * gated on the ATTEMPT, not success (a failed write can't re-fire every call = the old 180/s storm)
+    --   * untie = immediate write of our own-root handle (nil is rejected)
+    --   * never tie to an anchored part or one outside workspace; AncestryChanged watcher unties the moment
+    --     the tied part leaves the world (target died / reset / left)
+    -- The 2026-11-28 send caps (stomp 5/s, tools 10/s, shared 15/s budget) are kept - they're separate.
+    local TIE_REFRESH = 1
+    local holder = Instance.new("Folder")
+    local hcache = setmetatable({}, { __mode = "k" })
+    local function handle(part)
+        if not part then return nil end
+        local c = hcache[part]
+        if c then return c end
+        if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
         local v = holder:GetAttribute("r")
-        if v ~= nil and tostring(v) ~= "nil" then return v end
+        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
         return nil
     end
-    local function stillR(r)
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
+    local function scriptable(myRoot)
+        if KK.ScriptRoot == myRoot then return end
+        KK.ScriptRoot = myRoot
+        pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
     end
-    local function lockHum(myRoot)
-        local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
-        if not hum then return end
-        if KK.LockedHum ~= hum then
-            pcall(function()
-                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-                hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
-            end)
-            KK.LockedHum = hum
-        end
-        if not hum.PlatformStand then hum.PlatformStand = true end
-    end
-    local function unlockHum()
-        local hum = KK.LockedHum
-        if not hum then return end
-        KK.LockedHum = nil
-        pcall(function()
-            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-            hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
-            hum.PlatformStand = false
-        end)
-    end
-    local function canWrite() return os.clock() - KK.WriteAt >= WRITE_GAP end
-    -- the actual property write (the one thing here that costs a packet)
     local function writeRef(myRoot, part)
+        if not (myRoot and part) then return false end
+        scriptable(myRoot)
         if not sethiddenproperty then return false end
-        KK.WriteAt = os.clock()
-        if KK.TieRoot ~= myRoot then   -- setscriptable once per body, not per write
-            pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
-        end
-        local h = refHandle(part)
-        if not h then return false end
-        return (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
-    end
-    -- UNTIE IS ALWAYS IMMEDIATE (2026-11-28 lkill "problem sending data" fix). The write-cap build delayed
-    -- untie up to WRITE_GAP (PendingUntie). While it waited, the server still had us tied to the target, so:
-    --   * the target died / reset / respawned / left -> its part is destroyed, our root still points at it =
-    --     every physics packet references an instance with no network id = "There was a problem sending data"
-    --   * hide() threw us 15000+ up / 60000 out while still tied = a giant offset relative to the target
-    -- The last build the user confirmed kick-free (...-pre-strip) untied at once, refused parts outside the
-    -- world and had an AncestryChanged watcher; all three are back. Untie only fires when tied and ties are
-    -- capped at 2/s, so this adds at most 2 more writes/s.
-    local function doUntie(myRoot)   -- handle to OUR OWN root (nil is rejected)
-        if not (myRoot and myRoot.Parent) then return end
-        Crumb("untie")
-        writeRef(myRoot, myRoot)
-        KK.TieRoot = myRoot
+        local h = handle(part)
+        return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
     end
     local function untie(myRoot)
+        if KK.LockedHum then
+            local hum = KK.LockedHum
+            KK.LockedHum = nil
+            pcall(function()
+                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+                hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
+                hum.PlatformStand = false
+            end)
+        end
         if KK.TieWatch then KK.TieWatch:Disconnect() KK.TieWatch = nil end
+        KK.TieAttemptTo, KK.TieAttemptRoot = nil, nil   -- a later re-tie to this same part writes at once
         if not KK.Tied then return end
-        KK.Tied, KK.TiedTo = false, nil
-        unlockHum()
-        if myRoot then doUntie(myRoot) end
+        KK.Tied, KK.TiedTo, KK.TieRoot = false, nil, nil
+        if not myRoot then return end
+        Crumb("untie (own-root handle, hidden)")
+        writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
     end
     local function tie(myRoot, part)
         if not (myRoot and part) then return end
-        -- NEVER tie to an ANCHORED part (a knocked DH body's root is anchored) or one that's left the world
-        -- (a ref to a removed part = dangling replication root = the send error). Untie once, not per call.
-        if (part:IsA("BasePart") and part.Anchored) or not part:IsDescendantOf(workspace) then
-            if KK.Tied then untie(myRoot) end
-            return
-        end
-        local fresh = not KK.Tied or KK.TiedTo ~= part or KK.TieRoot ~= myRoot
-        if (fresh or os.clock() - KK.WriteAt >= TIE_REFRESH) and canWrite() then
-            if KK.TiedTo ~= part then
-                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name)
-                -- untie the moment the tied part leaves the world (target died / reset / left / corpse
-                -- cleaned up), in the same frame, before the next physics send - not when a loop notices
-                if KK.TieWatch then KK.TieWatch:Disconnect() end
-                KK.TieWatch = part.AncestryChanged:Connect(function()
-                    if KK.TiedTo == part and not part:IsDescendantOf(workspace) then untie(KK.TieRoot) end
-                end)
+        -- never tie to an anchored part or one that's left the world (a ref to a removed part is a
+        -- dangling replication root)
+        if part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
+        local now = os.clock()
+        local same = KK.Tied and KK.TiedTo == part and KK.TieRoot == myRoot
+        local attemptNew = KK.TieAttemptTo ~= part or KK.TieAttemptRoot ~= myRoot
+        if attemptNew or now - (KK.TieAttemptAt or 0) >= TIE_REFRESH then
+            if not same then
+                Crumb("tie -> " .. (part.Parent and part.Parent.Name or "?") .. "." .. part.Name .. " (rootref, hidden)")
             end
-            writeRef(myRoot, part)
-            KK.Tied, KK.TiedTo, KK.TieRoot = true, part, myRoot
+            KK.TieAttemptTo, KK.TieAttemptRoot, KK.TieAttemptAt = part, myRoot, now
+            local ok = writeRef(myRoot, part)
+            if ok then
+                KK.Tied, KK.TiedTo, KK.TieRoot, KK.TieAt = true, part, myRoot, now
+                if not same then
+                    -- untie the moment the tied part leaves the world (target died / reset / left),
+                    -- instead of waiting for the kill loop to notice
+                    if KK.TieWatch then KK.TieWatch:Disconnect() end
+                    KK.TieWatch = part.AncestryChanged:Connect(function()
+                        if KK.TiedTo == part and not part:IsDescendantOf(workspace) then
+                            untie(KK.TieRoot)
+                        end
+                    end)
+                end
+            end
         end
-        -- inside the gap the write is skipped; the caller's CFrame still glues us and the next call retries
-        stillR(myRoot)
-        if KK.Tied then lockHum(myRoot) end
+        local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if KK.LockedHum ~= hum then
+                pcall(function()
+                    hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+                    hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
+                end)
+                KK.LockedHum = hum
+            end
+            hum.PlatformStand = true
+        end
     end
 
     local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
