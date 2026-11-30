@@ -550,7 +550,7 @@ getgenv().StandLoaded = true
 local S = getgenv().Settings or {}
 -- THE TIE (fixed, not a setting): pure PhysicsRepRootRef write, only on target change - see TIE in the kill engine.
 TieMethod, TieWrite = 'ref', 'hidden'
-warn("[Stand] tie: rootref / revenant 12-01 (every call, self-part untie, stomp unties first) / fps 30")
+warn("[Stand] tie: rootref / revenant 12-01 / evade: normal tp void (no hops) / fps 30")
 STAND = game:GetService("Players").LocalPlayer
 rs = game:GetService("RunService")
 local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
@@ -786,7 +786,7 @@ float.Parent = workspace
 --------------------------------------------------------------------
 -- Revenant's GunKill.ShopBuy fixes (2026-11-27, "sometimes doesn't buy the knife"):
 --  * find the item by NAME only - the old check also needed a Head + a direct ClickDetector, which are
---    missing while the shop is streamed out (the stand waits 15000+ studs up in the void evade) = "not found"
+--    missing while the shop is streamed out (the stand waits at the under-map VOID spot) = "not found"
 --  * position from the model pivot, ClickDetector searched recursively and re-fetched every click
 --  * stream the shop in first, HOLD the spot every frame for 0.25s before the first click (the server still
 --    has us at the old spot right after a teleport = out-of-range clicks), then click every 0.2s
@@ -1093,12 +1093,7 @@ do
     -- SEND LIMITER (2026-11-28): every Tool:Activate / Deactivate, EquipTool and FireServer here goes
     -- through CanSend (per-kind gap + one shared SEND_RATE budget) - see SEND LIMITER near Report().
     local KK = { Standoff = 1.5, TapRate = 0.1, LastTap = 0, Knife = nil, PinRoot = nil, Pin = false, Tied = false, LockedHum = nil,
-        Safe = false, HopPos = nil, HopAt = 0 }   -- Safe = loop modes: every hide is the VOID EVADE below
-    -- VOID EVADE (Revenant's default post-kill evade; replaces the old 1e29 "Safe Mode" void that kicked
-    -- mobile executors with "There was a problem sending data"): teleport WAY up (Height + up to Jitter)
-    -- and re-roll a random spot anywhere in +-Range on X/Z every Hop seconds. Plain CFrame, no tie, normal
-    -- float range. Nobody can reach it, and the fast long hops can't be tracked or led.
-    local EVADE = { Height = 15000, Jitter = 3000, Range = 60000, Hop = 0.12 }
+        Safe = false }   -- Safe = loop modes (lkill / loopknife / loopflame); hide() = normal tp void evade either way
 
     -- TIE = REVENANT 12-01 (ported 2026-12-01, user: "rework the stand once more and port it"). The stand's
     -- 11-27 write-on-change + 1s refresh gate (cached handle) is the bug Revenant fixed: the tie silently
@@ -1247,37 +1242,18 @@ do
         return false
     end
 
-    -- where the stand waits while the target can't be hurt (dead / respawning / spawn shield / reloading).
-    -- Loop modes = VOID EVADE: untie every frame (a live tie would replicate us onto the target, not the
-    -- evade spot), keep FallenPartsDestroyHeight NaN (re-asserted if the game resets it), hop, and only
-    -- leave to strike. Once modes = the plain under-map VOID spot.
-    -- POST-KILL RELEASE BURST (Revenant GunKill.ReleaseTime/Gap): one untie can be lost / not honored while
-    -- the victim's body dies, so for RELEASE_TIME after every kill hide() re-sends a FORCED untie every
-    -- RELEASE_GAP s (<= 15 writes). Armed by releaseBurst() the moment a stomp lands.
-    local RELEASE_TIME, RELEASE_GAP = 0.75, 0.05
-    local function releaseBurst() KK.ReleaseUntil, KK.ReleaseNext = os.clock() + RELEASE_TIME, 0 end
+    -- where the stand waits while the target can't be hurt (dead / respawning / spawn shield / reloading)
+    -- and right after a kill: the NORMAL TP VOID EVADE (2026-12-01, user: "make sure the void evade is the
+    -- normal tp void evade" - .lkill kicked instantly with "problem sending data"). One plain teleport to
+    -- the under-map VOID spot, held there, for BOTH kill and lkill. The old loop-mode evade re-teleported
+    -- 60000+ studs every 0.12s (8 huge jumps a second) - the only thing lkill did that kill didn't.
+    -- Untie first (a live tie would replicate us onto the target, not the void). NO forced untie burst
+    -- here: on the stand that re-wrote a self-ref while already untied, the exact write that kicked the
+    -- phone in tietest (2026-11-28). The stomp unties before it fires, so there's no corpse tie to burst.
     local function hide(r, plr)
         untie(r)
-        local rnow = os.clock()
-        if rnow < (KK.ReleaseUntil or 0) and rnow >= (KK.ReleaseNext or 0) then
-            KK.ReleaseNext = rnow + RELEASE_GAP
-            untie(r, true)
-        end
-        Crumb(KK.Safe and "void evade hops" or "void wait")
-        if KK.Safe then
-            if workspace.FallenPartsDestroyHeight == workspace.FallenPartsDestroyHeight then
-                pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
-            end
-            local now = os.clock()
-            if not KK.HopPos or now >= KK.HopAt then
-                KK.HopPos = Vector3.new(math.random(-EVADE.Range, EVADE.Range),
-                    EVADE.Height + math.random(0, EVADE.Jitter), math.random(-EVADE.Range, EVADE.Range))
-                KK.HopAt = now + EVADE.Hop
-            end
-            r.CFrame = CFrame.new(KK.HopPos)
-        else
-            r.CFrame = VOID
-        end
+        Crumb(KK.Safe and "void evade (tp)" or "void wait")
+        r.CFrame = VOID
         still(r)
     end
 
@@ -1319,7 +1295,7 @@ do
             if lifeEnded(life, plr) then result = "dead" break end   -- SDeath / Dead / hp 0 / body swapped
             if r then
                 if not alive or shielded(plr) or not SanePart(tRoot) then
-                    hide(r, plr)                         -- not killable yet: void (once) / void evade (loop)
+                    hide(r, plr)                         -- not killable yet: normal tp void evade
                 else
                     local k = heldKnife()
                     if not k then
@@ -1358,8 +1334,8 @@ do
     -- the corpse is deleted (~3s), so the void evade only showed once the body was gone. So the tie is only
     -- the APPROACH: STOMP_SETTLE s tied to the first UNANCHORED torso (the knocked HRP is anchored = frozen
     -- replication), then one FORCED untie, and "Stomp" only fires STOMP_GAP s after that on a plain CFrame
-    -- pin (a knocked body barely moves). When it lands we're already untied: hide() + the release burst
-    -- leave the corpse that same frame.
+    -- pin (a knocked body barely moves). When it lands we're already untied: hide() (normal tp void evade)
+    -- leaves the corpse that same frame.
     -- Stompable = Cysense CanStomp (K.O true, SDeath not true) + not dead + we're not knocked.
     -- Landed = bodyDead (SDeath / Dead / hp 0) / body gone / respawned. The old "our hp/armor jumped"
     -- reward guess is removed (Revenant 12-01). No short timer: keeps stomping until it lands, they're
@@ -1409,7 +1385,7 @@ do
                     tie(r, wb)                       -- approach: carries our server body onto them
                 elseif not untied then
                     untied, untiedAt = true, now
-                    untie(r, true)                   -- forced: the kill must never land while tied
+                    untie(r)                         -- the kill must never land while tied (writes only if tied)
                 end
                 r.CFrame = CFrame.new(wb.Position + Vector3.new(0, STOMP_UP, 0))
                 still(r)
@@ -1428,10 +1404,7 @@ do
         end
         local r = getRoot(STAND)
         untie(r)
-        if landed then
-            releaseBurst()                   -- forced untie every RELEASE_GAP for RELEASE_TIME (in hide)
-            if r then hide(r, plr) end       -- leave the corpse THIS frame
-        end
+        if landed and r then hide(r, plr) end   -- leave the corpse THIS frame (normal tp void evade)
         return landed
     end
 
@@ -1584,7 +1557,7 @@ do
                     FL.EmptySince, FL.LastReload = nil, 0
                     Busy = true
                 elseif not alive or shielded(plr) or not SanePart(tRoot) then
-                    holdFire(true); hide(r, plr)         -- not killable yet: void / void evade, mag topped up
+                    holdFire(true); hide(r, plr)         -- not killable yet: normal tp void evade, mag topped up
                     topUp(f, hum)
                 else
                     -- EMERGENCY RELOAD: dry on a live target -> under the map until refilled (or partial after 4s)
@@ -1678,7 +1651,7 @@ do
             local r, tRoot, tHum = getRoot(STAND), getRoot(plr), getHumanoid(plr)
             if r then
                 if not (tRoot and tHum and tHum.Health > 0) or shielded(plr) or not SanePart(tRoot) then
-                    hide(r, plr)                              -- not hittable yet: void (once) / void evade (loop)
+                    hide(r, plr)                              -- not hittable yet: normal tp void evade
                 else
                     local f = fists()
                     NK.Surface = tRoot.Position
@@ -1710,7 +1683,7 @@ do
         -- KK.Run = the run that owns the shared state; a run replaced by a newer knife/flame command must
         -- not reset it on its way out (and must not save the newer run's NaN as the "old" fall height)
         if not KK.Run then KK.OldFall = workspace.FallenPartsDestroyHeight end
-        KK.Run, KK.Safe, KK.HopPos = gen, loop == true, nil
+        KK.Run, KK.Safe = gen, loop == true
         pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)   -- chasing a void evader can't void-kill us
         local kills = 0
         local uid = plr.UserId
@@ -1724,14 +1697,6 @@ do
                         landedAt = os.clock()
                         kills = kills + 1
                         Report(name .. ": killed " .. plr.Name .. (loop and (" (x" .. kills .. ")") or ""))
-                        if not loop then
-                            -- once mode: stay off the corpse for the release burst before going home
-                            while gen == CmdGen and os.clock() < (KK.ReleaseUntil or 0) do
-                                local r = getRoot(STAND)
-                                if r then hide(r, plr) end
-                                rs.Heartbeat:Wait()
-                            end
-                        end
                     elseif gen == CmdGen then
                         Report(name .. ": knocked " .. plr.Name .. " but the stomp didn't land" .. (loop and " - retrying" or ""))
                     end
@@ -1746,7 +1711,7 @@ do
                     -- K.O right after a landed stomp is just the death flag lagging: give it 3s.
                     local t1 = os.clock()
                     while gen == CmdGen and plr.Parent and os.clock() - t1 < 30
-                        and (Dead(plr).Value == true or not getRoot(plr) or os.clock() < (KK.ReleaseUntil or 0)
+                        and (Dead(plr).Value == true or not getRoot(plr)
                             or (landedAt and KO(plr).Value == true and os.clock() - landedAt < 3)) do
                         local r = getRoot(STAND)
                         if r then hide(r, plr) end   -- loop = void evade until they're back
@@ -1780,7 +1745,7 @@ do
         end)
         if not ok then warn("[Stand] " .. name .. " error:", err) end
         if KK.Run == gen then
-            KK.Run, KK.Safe, KK.HopPos = nil, false, nil
+            KK.Run, KK.Safe = nil, false
             FL.Aim = nil
             untie(getRoot(STAND))
             local oldFall = KK.OldFall or -10000
@@ -1815,7 +1780,7 @@ do
         "tie target - RAW (plain sethiddenproperty)",
         "tie target - engine (setscriptable + assignment)",
         "tie target - hidden (the real tie)",
-        "void evade hops, no tie",
+        "void evade (normal tp), no tie",
     }
     local TT_ROUTE = { [3] = 'raw', [4] = 'engine' }
     local function readback(r, part)
@@ -1840,20 +1805,14 @@ do
             Crumb(label)
             KK.Route = TT_ROUTE[i]
             if i == 6 then pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end) end
-            local t0, writes, okWrites, hopPos, hopAt, froze, rb = os.clock(), 0, 0, nil, 0, false, nil
+            local t0, writes, okWrites, froze, rb = os.clock(), 0, 0, false, nil
             while gen == CmdGen and os.clock() - t0 < 5 and plr.Parent do
                 rs.Heartbeat:Wait()
                 Busy, follow, noclip = true, false, true
                 local r, tRoot = getRoot(STAND), getRoot(plr)
                 if r and tRoot and SanePart(tRoot) then
                     if i == 6 then
-                        local now = os.clock()
-                        if not hopPos or now >= hopAt then
-                            hopPos = Vector3.new(math.random(-EVADE.Range, EVADE.Range),
-                                EVADE.Height + math.random(0, EVADE.Jitter), math.random(-EVADE.Range, EVADE.Range))
-                            hopAt = now + EVADE.Hop
-                        end
-                        r.CFrame = CFrame.new(hopPos)
+                        r.CFrame = VOID   -- the normal tp void evade (same as hide)
                     else
                         -- phase 2 used to write our OWN root into an EMPTY PhysicsRepRootRef (never tied
                         -- first) = kicked the phone with "error sending data" (2026-11-28). The stand never
