@@ -16,6 +16,7 @@ local COMMANDS = {
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
     { name="fix",                  desc="reset everything, back to the void" },
+    { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] (no name = you)" },
     { name="tie",    arg="toggle", desc="tie on|off - off = CFrame-only glue (test if the server freezes the stand)" },
 }
 local CMD_BY_NAME = {}
@@ -491,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07c"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: rootref (revenant) + wake + stale guard / void: under map")
+local BUILD = "12-07d"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: rootref (revenant) + stale guard + tietest (no wake) / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -512,12 +513,7 @@ local function flag(char, name)
     return v ~= nil and v.Value == true
 end
 local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
--- keep our body AWAKE while tied (Revenant PR.Wake: "NetworkIsSleeping=false so we keep sending"). A pinned,
--- zero-velocity body can be put to sleep, and a sleeping body stops sending its position = the server froze the
--- stand where it was (seen live 12-07 from the controller: exactly 0 drift while its own screen showed it glued).
-local function wake(r)
-    if sethiddenproperty then pcall(sethiddenproperty, r, "NetworkIsSleeping", false) end
-end
+-- NO NetworkIsSleeping writes (12-07c had a per-frame wake; user: "problem sending data" came back -> removed)
 
 -- a desync / anti-aim target can hold a NaN or absurd position; tying to it or CFraming from it puts broken
 -- numbers into our own replication (= kick). Never use such a part.
@@ -674,7 +670,10 @@ do
             pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
         end
         local h = handle(part)
-        return h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        TIE.Writes = (TIE.Writes or 0) + 1
+        local ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        if ok then TIE.OkWrites = (TIE.OkWrites or 0) + 1 end
+        return ok
     end
     local function selfPart(myRoot)
         local char = myRoot and myRoot.Parent
@@ -707,6 +706,7 @@ do
         if TIE.Off then untie(myRoot) return end   -- "tie off": CFrame-only glue
         if not part:IsA("BasePart") or part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
+        local written = false
         if not writeRef(myRoot, part) then
             -- the tie is what moves us on the SERVER; without it only a loose CFrame follow replicates
             if os.clock() - (TIE.FailNote or 0) > 5 then
@@ -714,6 +714,7 @@ do
                 Report(sethiddenproperty and "tie write FAILED (rejected) - CFrame only" or "tie write FAILED: executor has no sethiddenproperty")
             end
         else   -- every call, fresh handle
+            written = true
             TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
             if not same then
                 if TIE.Watch then TIE.Watch:Disconnect() end
@@ -733,6 +734,7 @@ do
             end
             hum.PlatformStand = true
         end
+        return written
     end
 end
 
@@ -945,7 +947,6 @@ do
             local now = os.clock()
             if now - st.At < STOMP_SETTLE then
                 tie(r, wb)
-                wake(r)
             elseif not st.Untied then
                 st.Untied, st.UntiedAt = true, now
                 untie(r)
@@ -972,7 +973,6 @@ do
         tie(r, tRoot)
         r.CFrame = backCF(tRoot)
         still(r)
-        wake(r)
         MELEE.PinRoot = tRoot
         if CanSend("tool", TAP_GAP) then
             pcall(function() knife:Activate() end)
@@ -1056,6 +1056,127 @@ local function BikeTP(pos, placeName)
 end
 
 --------------------------------------------------------------------
+-- KICK CRUMB: the step the stand is on goes to stand_crumb.txt (only when it changes). A kick runs no code,
+-- so the next load toasts whatever was left there (anything but "idle" = where the connection died).
+--------------------------------------------------------------------
+local function Crumb(step)
+    if not writefile or TIE.Crumb == step then return end
+    TIE.Crumb = step
+    pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " " .. tostring(step))
+end
+do
+    local ok, prev = pcall(function() return isfile and readfile and isfile("stand_crumb.txt") and readfile("stand_crumb.txt") end)
+    if ok and type(prev) == "string" and #prev > 0 and not prev:find(" idle$") then
+        warn("[Stand] last step before the previous session ended: " .. prev)
+        task.delay(4, function() Report("last step before the disconnect: " .. prev) end)
+    end
+    Crumb("idle")
+end
+
+--------------------------------------------------------------------
+-- TIETEST [name] [phase]: diagnose the tie, measured from the controller (server view). No name = the owner.
+-- Every phase is fenced by 1.5s in the VOID, so the server view shows exactly where each phase starts/ends.
+-- Each phase runs PHASE_T s, 4 studs behind the target:
+--   1 cframe     CFrame + zero velocity every frame, NO tie            -> does a plain CFrame replicate?
+--   2 tie+cframe tie (every frame, fresh handle) + CFrame (= m's glue) -> does the real glue replicate?
+--   3 tie only   placed ONCE, then ONLY the tie every frame, no CFrame -> server body moves with the target
+--                (owner walks) = the tie works; server body stays put = the tie does nothing
+--   4 untie      one untie write, then held 4 behind by CFrame 2s     -> does the server let go?
+-- Report per phase: tie writes ok/attempted + readback of PhysicsRepRootRef. Crumbs name the phase (kick).
+--------------------------------------------------------------------
+local TieTest
+do
+    local PHASE_T, FENCE_T = 6, 1.5
+    local NAMES = { "cframe", "tie+cframe", "tie only", "untie" }
+    local function behind(tRoot)
+        local look = tRoot.CFrame.LookVector
+        local flat = Vector3.new(look.X, 0, look.Z)
+        flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
+        local pos = tRoot.Position - flat * 4
+        return CFrame.lookAt(pos, pos + flat)
+    end
+    local function readback(r)
+        if not gethiddenproperty then return "no gethiddenproperty" end
+        local ok, v = pcall(gethiddenproperty, r, "PhysicsRepRootRef")
+        if not ok then return "read error" end
+        if v == nil or tostring(v) == "nil" then return "EMPTY" end
+        local okn, n = pcall(function() return v:GetFullName() end)
+        return okn and n or tostring(v)
+    end
+    function TieTest(plr, startPhase)
+        local gen = CmdGen
+        local wasOff = TIE.Off
+        TIE.Off = false
+        Mode = "test"
+        local results = {}
+        local function alive() return gen == CmdGen and plr.Parent ~= nil end
+        local function fence(label)
+            Crumb("tietest void " .. label)
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < FENCE_T do
+                local r = getRoot(STAND)
+                if r then hide(r) end
+                RS.Heartbeat:Wait()
+            end
+        end
+        fence("start")
+        for phase = math.clamp(startPhase or 1, 1, 4), 4 do
+            if not alive() then break end
+            local name = NAMES[phase]
+            Crumb("tietest " .. phase .. " " .. name)
+            Report("tietest " .. phase .. "/4: " .. name)
+            TIE.Writes, TIE.OkWrites = 0, 0
+            local placed, rb = false, "-"
+            local t0 = os.clock()
+            local dur = (phase == 4) and 2 or PHASE_T
+            if phase == 4 then
+                -- re-tie for a moment so there is something to untie, then the single untie write
+                local r, tRoot = getRoot(STAND), getRoot(plr)
+                if r and tRoot then tie(r, tRoot) r.CFrame = behind(tRoot) still(r) end
+                RS.Heartbeat:Wait()
+                r = getRoot(STAND)
+                if r then untie(r) rb = readback(r) end
+            end
+            while alive() and os.clock() - t0 < dur do
+                local r, tRoot = getRoot(STAND), getRoot(plr)
+                if r and tRoot and SanePart(tRoot) then
+                    if phase == 1 then
+                        untie(r)
+                        r.CFrame = behind(tRoot)
+                        still(r)
+                    elseif phase == 2 then
+                        tie(r, tRoot)
+                        r.CFrame = behind(tRoot)
+                        still(r)
+                    elseif phase == 3 then
+                        if not placed then placed = true r.CFrame = behind(tRoot) end
+                        tie(r, tRoot)
+                        still(r)
+                    else
+                        r.CFrame = behind(tRoot)
+                        still(r)
+                    end
+                end
+                RS.Heartbeat:Wait()
+            end
+            local r = getRoot(STAND)
+            if phase ~= 4 and r then rb = readback(r) end
+            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rb " .. rb
+            if r then untie(r) end
+            fence("after " .. phase)
+        end
+        TIE.Off = wasOff
+        if gen == CmdGen then
+            Mode = "void"
+            Crumb("idle")
+        end
+        local msg = "tietest: " .. table.concat(results, " | ")
+        warn("[Stand] " .. msg)
+        Report(msg)
+    end
+end
+
+--------------------------------------------------------------------
 -- MAIN LOOP (skido Heartbeat): camera, then whatever the mode says
 --------------------------------------------------------------------
 RS.Heartbeat:Connect(function()
@@ -1071,7 +1192,9 @@ RS.Heartbeat:Connect(function()
     if TIE.Tied and (not (tp and tp.Parent) or tp.Anchored) then untie(TIE.TieRoot or r) end
     if not (r and hum) or Busy then return end
 
-    if Mode == "melee" then
+    if Mode == "test" then
+        hoverOff()   -- TieTest owns the body
+    elseif Mode == "melee" then
         hoverOff()
         stepMelee(r, hum, char)
     elseif Mode == "follow" then
@@ -1130,7 +1253,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, unm, view, unview, tp, fix, tie")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, unm, view, unview, tp, fix, tie, tietest")
         return
     end
     local words = line:split(" ")
@@ -1171,6 +1294,14 @@ local function dispatch(raw)
         if not pos then Report("tp: unknown place '" .. tostring(arg) .. "'") return end
         Report("tp -> " .. place)
         BikeTP(pos, place)
+    elseif cmd == "tietest" then
+        local name, phase = words[2], tonumber(words[3])
+        if name and tonumber(name) then phase, name = tonumber(name), nil end
+        local p = name and gplr(name) or getOwner()
+        if not p then Report("tietest: no player matches '" .. tostring(name) .. "'") return end
+        MELEE.Queue, MELEE.Target, MELEE.Stomp = {}, nil, nil
+        Report("tietest on " .. p.Name .. " from phase " .. (phase or 1))
+        TieTest(p, phase)
     elseif cmd == "tie" then
         if arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
         if TIE.Off then untie(getRoot(STAND)) end
