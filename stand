@@ -486,7 +486,7 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-warn("[Stand] skido rewrite 12-07 / tie: rootref (revenant) / void: under map")
+warn("[Stand] skido rewrite 12-07b / m: knife light glue / tie: rootref (revenant) / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -694,7 +694,13 @@ do
         if not (myRoot and part) then return end
         if not part:IsA("BasePart") or part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
-        if writeRef(myRoot, part) then   -- every call, fresh handle
+        if not writeRef(myRoot, part) then
+            -- the tie is what moves us on the SERVER; without it only a loose CFrame follow replicates
+            if os.clock() - (TIE.FailNote or 0) > 5 then
+                TIE.FailNote = os.clock()
+                Report(sethiddenproperty and "tie write FAILED (rejected) - CFrame only" or "tie write FAILED: executor has no sethiddenproperty")
+            end
+        else   -- every call, fresh handle
             TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
             if not same then
                 if TIE.Watch then TIE.Watch:Disconnect() end
@@ -826,22 +832,20 @@ local function hoverOff()
 end
 
 --------------------------------------------------------------------
--- MELEE ("m", skido): knife held, charge-press it from the void; while the swing animation is in its hit
--- window the stand is tied + placed under the target, otherwise it's back in the void. Knocked = stomp.
+-- MELEE ("m"): skido's loop (queue, void while they can't be hurt, every life until unm) with Revenant's
+-- KNIFE LIGHT strike: glued 1.5 studs on their back, tied every frame, knife tapped (press + release).
+-- 12-07 fix: skido's swing-window strike never fired (DH's anim ids read "http://www.roblox.com/asset/?id=",
+-- not "rbxassetid://"), so the stand sat in the void with its camera on the target. Knocked = stomp.
 -- Every life until "unm" (a dead / shielded target = wait in the void); several names = a queue that
 -- rotates on each death.
 -- Stomp = Revenant rule: tie only to APPROACH (STOMP_SETTLE s to the first unanchored torso), then untie and
 -- fire "Stomp" on a plain CFrame pin, so the kill never lands while tied (a held tie sticks to the corpse).
 --------------------------------------------------------------------
-local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false }
+local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil }
 local stepMelee
 do
-    local SWING_ANIM = "rbxassetid://3033717454"
-    local SWING_FROM, SWING_TO = 0.82, 1.22     -- skido's hit window in the swing
-    local CHARGE_GAP = 0.15                     -- knife Activate from the void
-    local STRIKE_DEPTH = 2.5                    -- under the target's root
+    local STANDOFF, TAP_GAP = 1.5, 0.1          -- Knife Light: 1.5 studs on their back, 10 taps/s (send limiter)
     local STOMP_UP, STOMP_SETTLE, STOMP_GAP, STOMP_RETRY = 3.5, 0.2, 0.05, 0.2
-    local UP = CFrame.Angles(math.pi / 2, 0, 0)
 
     local function isKnife(t) return t:IsA("Tool") and t.Name:lower():find("knife") ~= nil end
     local function findKnife()
@@ -852,24 +856,21 @@ do
         end
         return nil
     end
-    local function swingTrack(hum)
-        local animator = hum:FindFirstChildOfClass("Animator") or hum
-        local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
-        if not ok then return nil end
-        for _, tr in ipairs(tracks) do
-            if tr.Animation and tr.Animation.AnimationId == SWING_ANIM then return tr end
-        end
-        return nil
-    end
-    -- under their root facing straight UP at them (Revenant's verified knock pose; skido's lookAt here is
-    -- degenerate once we're right under them)
-    local function strikeCF(tRoot)
+    -- glued STANDOFF studs behind their root, level, facing the way they face (from their LIVE root)
+    local function backCF(tRoot)
         local look = tRoot.CFrame.LookVector
         local flat = Vector3.new(look.X, 0, look.Z)
         flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
-        local pos = tRoot.Position - Vector3.new(0, STRIKE_DEPTH, 0)
-        return CFrame.lookAt(pos, pos + flat) * UP
+        local pos = tRoot.Position - flat * STANDOFF
+        return CFrame.lookAt(pos, pos + flat)
     end
+    -- second pin on RenderStepped so the stand never draws a frame off their back (Revenant Knife Light)
+    RS.RenderStepped:Connect(function()
+        local tRoot = MELEE.PinRoot
+        if not tRoot or Mode ~= "melee" or Busy then return end
+        local r = getRoot(STAND)
+        if r and tRoot.Parent and SanePart(tRoot) then r.CFrame = backCF(tRoot) still(r) end
+    end)
     local function weldPart(char)   -- first UNANCHORED torso (the knocked HRP is anchored = frozen replication)
         for _, n in ipairs({ "UpperTorso", "LowerTorso", "Torso" }) do
             local p = char:FindFirstChild(n)
@@ -886,6 +887,7 @@ do
     end
 
     function stepMelee(r, hum, char)
+        MELEE.PinRoot = nil
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
         if not (MELEE.Target and MELEE.Target.Parent) then MELEE.Target = q[1]; View = q[1] end
@@ -944,27 +946,23 @@ do
         end
         MELEE.Stomp = nil
 
-        -- standing: knife in hand, strike only inside the swing's hit window
+        -- standing: KNIFE LIGHT (Revenant, user-verified). Equip the knife, then stay glued on their back:
+        -- tie + CFrame every frame (the tie is what puts us there on the SERVER, i.e. on everyone else's
+        -- screen), and light-tap (press + release) the knife 10x a second.
         toolsAway(char, knife)
         if knife.Parent ~= char then
             hide(r)
             if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
             return
         end
-        local track = swingTrack(hum)
-        if track then
-            local tp = track.TimePosition
-            if tp >= SWING_FROM and tp <= SWING_TO then
-                tie(r, tRoot)
-                r.CFrame = strikeCF(tRoot)
-                still(r)
-                return
-            end
-            hide(r)
-            return
+        tie(r, tRoot)
+        r.CFrame = backCF(tRoot)
+        still(r)
+        MELEE.PinRoot = tRoot
+        if CanSend("tool", TAP_GAP) then
+            pcall(function() knife:Activate() end)
+            pcall(function() knife:Deactivate() end)
         end
-        hide(r)
-        if CanSend("tool", CHARGE_GAP) then pcall(function() knife:Activate() end) end
     end
 end
 
