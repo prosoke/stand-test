@@ -16,6 +16,7 @@ local COMMANDS = {
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
     { name="fix",                  desc="reset everything, back to the void" },
+    { name="tie",    arg="toggle", desc="tie on|off - off = CFrame-only glue (test if the server freezes the stand)" },
 }
 local CMD_BY_NAME = {}
 for _, c in ipairs(COMMANDS) do CMD_BY_NAME[c.name] = c end
@@ -254,7 +255,7 @@ local function RunStandController()
             for _, c in ipairs(COMMANDS) do
                 if c.name:sub(1, #lower) == lower then
                     local hint = (c.arg == "player" and " <name>") or (c.arg == "players" and " <name> [name...]")
-                        or (c.arg == "place" and " <place>") or ""
+                        or (c.arg == "place" and " <place>") or (c.arg == "toggle" and " on|off") or ""
                     list[#list + 1] = { fill = c.name .. (c.arg and " " or ""), label = c.name .. hint, desc = c.desc }
                 end
             end
@@ -271,6 +272,10 @@ local function RunStandController()
                         break
                     end
                 end
+            end
+        elseif c.arg == "toggle" then
+            for _, v in ipairs({ "on", "off" }) do
+                if v:sub(1, #rest) == rest then list[#list + 1] = { fill = cmd .. " " .. v, label = cmd .. " " .. v, desc = c.desc } end
             end
         elseif c.arg == "player" or c.arg == "players" then
             -- complete the LAST word (m takes several names)
@@ -486,7 +491,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-warn("[Stand] skido rewrite 12-07b / m: knife light glue / tie: rootref (revenant) / void: under map")
+local BUILD = "12-07c"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: rootref (revenant) + wake + stale guard / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -506,6 +512,12 @@ local function flag(char, name)
     return v ~= nil and v.Value == true
 end
 local function still(r) r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
+-- keep our body AWAKE while tied (Revenant PR.Wake: "NetworkIsSleeping=false so we keep sending"). A pinned,
+-- zero-velocity body can be put to sleep, and a sleeping body stops sending its position = the server froze the
+-- stand where it was (seen live 12-07 from the controller: exactly 0 drift while its own screen showed it glued).
+local function wake(r)
+    if sethiddenproperty then pcall(sethiddenproperty, r, "NetworkIsSleeping", false) end
+end
 
 -- a desync / anti-aim target can hold a NaN or absurd position; tying to it or CFraming from it puts broken
 -- numbers into our own replication (= kick). Never use such a part.
@@ -645,7 +657,7 @@ float.Parent = workspace
 --     own root only as a fallback; only if tied (an untied self-write kicked the phone)
 --   * no PhysicsRepRootPart anywhere (pre-rollout property, ignored now)
 --------------------------------------------------------------------
-local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil }
+local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false }
 local tie, untie
 do
     local holder = Instance.new("Folder")
@@ -692,6 +704,7 @@ do
     end
     function tie(myRoot, part)
         if not (myRoot and part) then return end
+        if TIE.Off then untie(myRoot) return end   -- "tie off": CFrame-only glue
         if not part:IsA("BasePart") or part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
         if not writeRef(myRoot, part) then
@@ -932,6 +945,7 @@ do
             local now = os.clock()
             if now - st.At < STOMP_SETTLE then
                 tie(r, wb)
+                wake(r)
             elseif not st.Untied then
                 st.Untied, st.UntiedAt = true, now
                 untie(r)
@@ -958,6 +972,7 @@ do
         tie(r, tRoot)
         r.CFrame = backCF(tRoot)
         still(r)
+        wake(r)
         MELEE.PinRoot = tRoot
         if CanSend("tool", TAP_GAP) then
             pcall(function() knife:Activate() end)
@@ -1051,6 +1066,9 @@ RS.Heartbeat:Connect(function()
     local char = STAND.Character
     local r = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
+    -- STALE-TIE GUARD (Revenant): a tied part that turns anchored / leaves the world freezes our replication
+    local tp = TIE.TiedTo
+    if TIE.Tied and (not (tp and tp.Parent) or tp.Anchored) then untie(TIE.TieRoot or r) end
     if not (r and hum) or Busy then return end
 
     if Mode == "melee" then
@@ -1112,7 +1130,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, unm, view, unview, tp, fix")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, unm, view, unview, tp, fix, tie")
         return
     end
     local words = line:split(" ")
@@ -1153,6 +1171,10 @@ local function dispatch(raw)
         if not pos then Report("tp: unknown place '" .. tostring(arg) .. "'") return end
         Report("tp -> " .. place)
         BikeTP(pos, place)
+    elseif cmd == "tie" then
+        if arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
+        if TIE.Off then untie(getRoot(STAND)) end
+        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or "ON (rootref)"))
     elseif cmd == "fix" then
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying = {}, nil, nil, false
         Busy, BusyBy = false, nil
@@ -1230,9 +1252,10 @@ else
             end
         end
     end)
-    Report("online (" .. STAND.Name .. ") - in the void, type summon")
+    Report("online (" .. STAND.Name .. ") build " .. BUILD .. " - in the void, type summon")
 end
 
+pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = "build " .. BUILD .. " loaded", Duration = 8 }) end)
 if STAND.Character then
     local r = getRoot(STAND)
     if r then r.CFrame = VOID end
