@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07d"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: rootref (revenant) + stale guard + tietest (no wake) / void: under map")
+local BUILD = "12-07e"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: rootref 11-27 phone-safe (on change + 1s) + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -644,23 +644,30 @@ float.Name, float.Size, float.Anchored, float.Transparency = "FLOATPART", Vector
 float.Parent = workspace
 
 --------------------------------------------------------------------
--- THE TIE (Revenant 12-01, unchanged from the stand's last build):
---   * every tie() call writes PhysicsRepRootRef with a FRESHLY laundered handle (no cache / gate / refresh:
---     a throttled tie drops after ~15s); setscriptable once per root
+-- THE TIE = the 11-27 PHONE-SAFE TIE (verbatim from stand_control_1127.lua, the one build the user's phone ran
+-- tied with NO kicks). 12-07 tietest on the phone: phase 1 (CFrame only) fine, phase 2 (Revenant's every-frame
+-- fresh-handle write) = instant "There was a problem sending data". So on the stand:
+--   * one laundered handle per part (cached), setscriptable once per root
+--   * PhysicsRepRootRef written only when the target / root CHANGES, then re-asserted every TIE_REFRESH (1s);
+--     gated on the ATTEMPT, so a failed write can't turn into a retry storm
+--   * untie = one write of a handle to our own ROOT, only if tied; AncestryChanged watcher; never anchored parts
 --   * PlatformStand + FallingDown/Freefall off while tied
---   * never tie to an anchored part or one outside workspace; AncestryChanged watcher unties
---   * untie = ONE write of a handle to our own NON-root part (the engine resets that to the true default),
---     own root only as a fallback; only if tied (an untied self-write kicked the phone)
---   * no PhysicsRepRootPart anywhere (pre-rollout property, ignored now)
+-- Revenant keeps its every-call write (PC). Don't port either way without checking (see MOVEMENTS.md).
 --------------------------------------------------------------------
-local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false }
+local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
+    AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0 }
 local tie, untie
 do
+    local TIE_REFRESH = 1
     local holder = Instance.new("Folder")
+    local hcache = setmetatable({}, { __mode = "k" })
     local function handle(part)   -- an Instance stored in an attribute reads back as an InstanceRef
+        if not part then return nil end
+        local c = hcache[part]
+        if c then return c end
         if not pcall(function() holder:SetAttribute("r", part) end) then return nil end
         local v = holder:GetAttribute("r")
-        if v ~= nil and tostring(v) ~= "nil" then return v end
+        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
         return nil
     end
     local function writeRef(myRoot, part)
@@ -675,15 +682,6 @@ do
         if ok then TIE.OkWrites = (TIE.OkWrites or 0) + 1 end
         return ok
     end
-    local function selfPart(myRoot)
-        local char = myRoot and myRoot.Parent
-        if not char then return nil end
-        for _, n in ipairs({ "Head", "UpperTorso", "Torso", "LowerTorso" }) do
-            local p = char:FindFirstChild(n)
-            if p and p ~= myRoot and p:IsA("BasePart") then return p end
-        end
-        return nil
-    end
     function untie(myRoot)
         if TIE.LockedHum then
             local hum = TIE.LockedHum
@@ -695,32 +693,34 @@ do
             end)
         end
         if TIE.Watch then TIE.Watch:Disconnect() TIE.Watch = nil end
+        TIE.AttemptTo, TIE.AttemptRoot = nil, nil   -- a later re-tie to the same part writes at once
         if not TIE.Tied then return end
         TIE.Tied, TIE.TiedTo, TIE.TieRoot = false, nil, nil
         if not myRoot then return end
-        local sp = selfPart(myRoot)
-        if not (sp and writeRef(myRoot, sp)) then writeRef(myRoot, myRoot) end   -- nil is rejected
+        writeRef(myRoot, myRoot)   -- untie = ref to our own root (nil is rejected)
     end
     function tie(myRoot, part)
         if not (myRoot and part) then return end
         if TIE.Off then untie(myRoot) return end   -- "tie off": CFrame-only glue
         if not part:IsA("BasePart") or part.Anchored or not part:IsDescendantOf(workspace) then untie(myRoot) return end
+        local now = os.clock()
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
         local written = false
-        if not writeRef(myRoot, part) then
-            -- the tie is what moves us on the SERVER; without it only a loose CFrame follow replicates
-            if os.clock() - (TIE.FailNote or 0) > 5 then
+        local attemptNew = TIE.AttemptTo ~= part or TIE.AttemptRoot ~= myRoot
+        if attemptNew or now - TIE.AttemptAt >= TIE_REFRESH then
+            TIE.AttemptTo, TIE.AttemptRoot, TIE.AttemptAt = part, myRoot, now
+            if writeRef(myRoot, part) then
+                written = true
+                TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
+                if not same then
+                    if TIE.Watch then TIE.Watch:Disconnect() end
+                    TIE.Watch = part.AncestryChanged:Connect(function()
+                        if TIE.TiedTo == part and not part:IsDescendantOf(workspace) then untie(TIE.TieRoot) end
+                    end)
+                end
+            elseif os.clock() - (TIE.FailNote or 0) > 5 then
                 TIE.FailNote = os.clock()
                 Report(sethiddenproperty and "tie write FAILED (rejected) - CFrame only" or "tie write FAILED: executor has no sethiddenproperty")
-            end
-        else   -- every call, fresh handle
-            written = true
-            TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
-            if not same then
-                if TIE.Watch then TIE.Watch:Disconnect() end
-                TIE.Watch = part.AncestryChanged:Connect(function()
-                    if TIE.TiedTo == part and not part:IsDescendantOf(workspace) then untie(TIE.TieRoot) end
-                end)
             end
         end
         local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
@@ -1078,7 +1078,7 @@ end
 -- Every phase is fenced by 1.5s in the VOID, so the server view shows exactly where each phase starts/ends.
 -- Each phase runs PHASE_T s, 4 studs behind the target:
 --   1 cframe     CFrame + zero velocity every frame, NO tie            -> does a plain CFrame replicate?
---   2 tie+cframe tie (every frame, fresh handle) + CFrame (= m's glue) -> does the real glue replicate?
+--   2 tie+cframe tie (11-27 cadence: on change + 1s) + CFrame (= m's glue) -> does the real glue replicate?
 --   3 tie only   placed ONCE, then ONLY the tie every frame, no CFrame -> server body moves with the target
 --                (owner walks) = the tie works; server body stays put = the tie does nothing
 --   4 untie      one untie write, then held 4 behind by CFrame 2s     -> does the server let go?
@@ -1230,6 +1230,7 @@ STAND.CharacterAdded:Connect(function(char)
     -- new body: the old tie / humanoid lock died with the old root
     if TIE.Watch then TIE.Watch:Disconnect() end
     TIE.Tied, TIE.TiedTo, TIE.TieRoot, TIE.ScriptRoot, TIE.LockedHum, TIE.Watch = false, nil, nil, nil, nil, nil
+    TIE.AttemptTo, TIE.AttemptRoot = nil, nil
     MELEE.Stomp, MELEE.Buying = nil, false
     Busy, BusyBy = false, nil
     local r = char:WaitForChild("HumanoidRootPart", 10)
