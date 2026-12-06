@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07f"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07f (fresh key, readback, rewrite >=0.1s, reassert 0.5s, non-root untie) + stale guard + tietest / void: under map")
+local BUILD = "12-07g"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07f (fresh key, readback, rewrite >=0.1s, reassert 0.5s, non-root untie) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -523,7 +523,9 @@ local function SanePart(p)
     if not ok or not pos then return false end
     if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then return false end
     if math.abs(pos.X) > 1e5 or math.abs(pos.Y) > 1e5 or math.abs(pos.Z) > 1e5 then return false end
-    if vel and (vel.Magnitude ~= vel.Magnitude or vel.Magnitude > 5000) then return false end
+    -- 12-07g: NaN / inf velocity only. The old "> 5000 studs/s" cap refused every velocity-desync target, so
+    -- "m" sat in the void on them (STAND-MOBILE-TIE.md cause E). Our own velocity is zeroed every pin anyway.
+    if vel and (vel.Magnitude ~= vel.Magnitude or vel.Magnitude == math.huge) then return false end
     return true
 end
 
@@ -890,7 +892,8 @@ end
 -- Stomp = Revenant rule: tie only to APPROACH (STOMP_SETTLE s to the first unanchored torso), then untie and
 -- fire "Stomp" on a plain CFrame pin, so the kill never lands while tied (a held tie sticks to the corpse).
 --------------------------------------------------------------------
-local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil }
+local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil, PinCF = nil,
+    Last = { Char = nil, CF = nil }, VoidChar = nil, VoidAt = 0, VoidNote = 0 }
 local stepMelee
 do
     local STANDOFF, TAP_GAP = 1.5, 0.1          -- Knife Light: 1.5 studs on their back, 10 taps/s (send limiter)
@@ -906,20 +909,52 @@ do
         return nil
     end
     -- glued STANDOFF studs behind their root, level, facing the way they face (from their LIVE root)
-    local function backCF(tRoot)
-        local look = tRoot.CFrame.LookVector
+    local VOID_HOLD = 1.5   -- s a void target must stay clean before we tie to it again
+    local function backAt(cf)
+        local look = cf.LookVector
         local flat = Vector3.new(look.X, 0, look.Z)
         flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
-        local pos = tRoot.Position - flat * STANDOFF
+        local pos = cf.Position - flat * STANDOFF
         return CFrame.lookAt(pos, pos + flat)
     end
-    -- second pin on RenderStepped so the stand never draws a frame off their back (Revenant Knife Light)
+    local function backCF(tRoot) return backAt(tRoot.CFrame) end
+    -- second pin on RenderStepped so the stand never draws a frame off their back (Revenant Knife Light);
+    -- PinCF = the void hold's fixed spot (no tie)
     RS.RenderStepped:Connect(function()
-        local tRoot = MELEE.PinRoot
-        if not tRoot or Mode ~= "melee" or Busy then return end
+        if Mode ~= "melee" or Busy then return end
         local r = getRoot(STAND)
-        if r and tRoot.Parent and SanePart(tRoot) then r.CFrame = backCF(tRoot) still(r) end
+        if not r then return end
+        local tRoot = MELEE.PinRoot
+        if tRoot then
+            if tRoot.Parent and SanePart(tRoot) then r.CFrame = backCF(tRoot) still(r) end
+        elseif MELEE.PinCF then
+            r.CFrame = MELEE.PinCF
+            still(r)
+        end
     end)
+    -- put the stand on the target for this frame. Normal = tie + CFrame on their live root. VOID HOLD (12-07g):
+    -- their rendered root is NaN / past 1e5 now or was in the last VOID_HOLD s (Moon / skido / deep voids,
+    -- flick voids that alternate every frame). Tying would measure our offset against that broken spot and
+    -- CFraming there is the 1e29 phone kick, so: untie ONCE and CFrame-pin behind the last REAL spot we saw
+    -- them at this life. Staying untied for the whole hold stops a tie/untie flip every frame (write spam).
+    local function glue(r, t, tRoot, voidHold, now)
+        if voidHold then
+            untie(r)
+            local cf = backAt(MELEE.Last.CF)
+            r.CFrame = cf
+            still(r)
+            MELEE.PinCF = cf
+            if now - MELEE.VoidNote > 5 then
+                MELEE.VoidNote = now
+                Report("m: " .. t.Name .. " is in the void - holding their last real spot (no tie)")
+            end
+        else
+            tie(r, tRoot)
+            r.CFrame = backCF(tRoot)
+            still(r)
+            MELEE.PinRoot = tRoot
+        end
+    end
     local function weldPart(char)   -- first UNANCHORED torso (the knocked HRP is anchored = frozen replication)
         for _, n in ipairs({ "UpperTorso", "LowerTorso", "Torso" }) do
             local p = char:FindFirstChild(n)
@@ -936,7 +971,7 @@ do
     end
 
     function stepMelee(r, hum, char)
-        MELEE.PinRoot = nil
+        MELEE.PinRoot, MELEE.PinCF = nil, nil
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
         if not (MELEE.Target and MELEE.Target.Parent) then MELEE.Target = q[1]; View = q[1] end
@@ -951,12 +986,28 @@ do
         local tRoot = tc and tc:FindFirstChild("HumanoidRootPart")
         local tHum = tc and tc:FindFirstChildOfClass("Humanoid")
         if not (tRoot and tHum) or tHum.Health <= 0 or flag(tc, "SDeath") or flag(tc, "Dead")
-            or tc:FindFirstChildOfClass("ForceField") or not SanePart(tRoot) then
+            or tc:FindFirstChildOfClass("ForceField") then
             MELEE.Stomp = nil
             hide(r)
             rotate()
             return
         end
+        -- void / desync check (was: "not SanePart(tRoot)" = hide + skip, so a void target was never touched)
+        local now = os.clock()
+        local L = MELEE.Last
+        if L.Char ~= tc then L.Char, L.CF = nil, nil end
+        if SanePart(tRoot) then
+            L.Char, L.CF = tc, tRoot.CFrame
+        else
+            MELEE.VoidChar, MELEE.VoidAt = tc, now
+            if not L.CF then   -- never saw a real spot this life: nothing to hold, wait in the void
+                MELEE.Stomp = nil
+                hide(r)
+                rotate()
+                return
+            end
+        end
+        local voidHold = MELEE.VoidChar == tc and now - MELEE.VoidAt < VOID_HOLD
         if MELEE.Buying then return end
         local knife = findKnife()
         if not knife then
@@ -978,7 +1029,6 @@ do
             end
             local wb = weldPart(tc)
             if flag(char, "K.O") or not (wb and SanePart(wb)) then hide(r) return end
-            local now = os.clock()
             if now - st.At < STOMP_SETTLE then
                 tie(r, wb)
             elseif not st.Untied then
@@ -1003,17 +1053,11 @@ do
             if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
             -- 12-07f: already glued on them = keep the glue while the knife comes back. The old hide() here
             -- was an untie write + void + a fresh tie write next frame (the flap in STAND-MOBILE-TIE.md).
-            if not (TIE.Tied and TIE.TiedTo == tRoot) then hide(r) return end
-            tie(r, tRoot)
-            r.CFrame = backCF(tRoot)
-            still(r)
-            MELEE.PinRoot = tRoot
+            if not (voidHold or (TIE.Tied and TIE.TiedTo == tRoot)) then hide(r) return end
+            glue(r, t, tRoot, voidHold, now)
             return
         end
-        tie(r, tRoot)
-        r.CFrame = backCF(tRoot)
-        still(r)
-        MELEE.PinRoot = tRoot
+        glue(r, t, tRoot, voidHold, now)
         if CanSend("tool", TAP_GAP) then
             pcall(function() knife:Activate() end)
             pcall(function() knife:Deactivate() end)
