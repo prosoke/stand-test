@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07g"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07f (fresh key, readback, rewrite >=0.1s, reassert 0.5s, non-root untie) + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-07h"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -646,39 +646,44 @@ float.Name, float.Size, float.Anchored, float.Transparency = "FLOATPART", Vector
 float.Parent = workspace
 
 --------------------------------------------------------------------
--- THE TIE = 12-07f STAND-MOBILE tie (see Downloads/stand/STAND-MOBILE-TIE.md; NOT Revenant's, don't port either way).
--- The 11-27 tie this replaces kept the server body in the void / frozen on "m": its untie pointed RootRef at our
--- own ROOT (holds as-is = the server freezes us where it last had us), and it re-wrote a CACHED handle from one
--- shared attribute slot every 1s without checking it took. The phone still can't take an every-frame write
--- (12-07 tietest phase 2 = "problem sending data"), so:
---   * a FRESH laundered handle on every write, each in its own attribute key (ring of 64), no cache
---   * untie = ONE write of a handle to our own NON-root part (Head / torso; engine resets it next frame),
---     only if tied
---   * the write is READ BACK (local, no network): rewrite only when RootRef isn't the target (>= 0.1s apart)
---     plus a re-assert every 0.5s = ~2 writes/s when it holds, 10/s worst case (vs 60/s that kicked)
---   * if a readback straight after our own write doesn't match, readback can't be trusted on this executor:
---     fall back to the 0.5s re-assert only (never a 10/s storm on a check that always fails)
+-- THE TIE = 12-07h STAND-MOBILE tie (see Downloads/stand/STAND-MOBILE-TIE.md; NOT Revenant's, don't port either way).
+-- What kicks the phone ("There was a problem sending data") is how many NEW refs it has to send up: every write
+-- of a freshly laundered handle is a new ref in the phone's physics data. Every frame (Revenant) = instant kick;
+-- 12-07f/g re-wrote a fresh handle every 0.1s whenever the readback said "not tied" = 10 new refs/s = kick.
+-- The 11-27 tie (one shared "r" slot, cached) didn't kick but didn't tie either: its untie laundered our own
+-- ROOT into that same slot, so the cached target handle most likely ended up pointing at us (frozen in place).
+-- So, 12-07h:
+--   * ONE handle per part, made once in that part's OWN attribute key, cached. Nothing ever re-points it
+--     (untie uses our own Head's key, never a target's)
+--   * write ONCE per (target part, our root). No rewrite loop, no re-assert. A write the executor REJECTS
+--     (pcall false / no handle) may retry once a second, nothing else does
+--   * readback (local, no network) only to REPORT: one check 0.5s after the write -> TIE.RbFail + a toast.
+--     It never triggers a write
+--   * untie = ONE write of our own NON-root part (Head / torso; engine resets it next frame), only if tied
 --   * never anchored parts, AncestryChanged watcher, PlatformStand + FallingDown/Freefall off while tied
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
-    AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Writes = 0, OkWrites = 0, RbFail = 0, RbBad = false }
+    AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0 }
 local tie, untie
 do
-    local REWRITE_MIN, REASSERT = 0.1, 0.5
+    local RETRY_FAILED, CHECK_AFTER = 1, 0.5
     local holder = Instance.new("Folder")
+    local hcache = setmetatable({}, { __mode = "k" })   -- part -> its handle (own key, never reused)
     local seq = 0
     local function handle(part)   -- an Instance stored in an attribute reads back as an InstanceRef
         if not part then return nil end
-        seq = seq % 64 + 1        -- fresh key each write: an old handle can never be re-pointed at another part
-        local k = "r" .. seq
+        local c = hcache[part]
+        if c then return c end
+        seq = seq + 1
+        local k = "p" .. seq       -- this part's own key: no other part is ever laundered into it
         if not pcall(function() holder:SetAttribute(k, part) end) then return nil end
         local v = holder:GetAttribute(k)
-        if v ~= nil and tostring(v) ~= "nil" then return v end
+        if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
         return nil
     end
     -- true / false = what RootRef points at; nil = can't read it here
     local function refIs(myRoot, part)
-        if TIE.RbBad or not gethiddenproperty then return nil end
+        if not gethiddenproperty then return nil end
         local ok, v = pcall(gethiddenproperty, myRoot, "PhysicsRepRootRef")
         if not ok then return nil end
         if v == nil or tostring(v) == "nil" then return false end
@@ -720,7 +725,7 @@ do
             end)
         end
         if TIE.Watch then TIE.Watch:Disconnect() TIE.Watch = nil end
-        TIE.AttemptTo, TIE.AttemptRoot = nil, nil   -- a later re-tie writes at once
+        TIE.AttemptTo, TIE.AttemptRoot, TIE.Checked = nil, nil, true   -- a later re-tie writes at once
         if not TIE.Tied then return end
         TIE.Tied, TIE.TiedTo, TIE.TieRoot = false, nil, nil
         if not myRoot then return end
@@ -733,20 +738,13 @@ do
         local now = os.clock()
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
         local attemptNew = TIE.AttemptTo ~= part or TIE.AttemptRoot ~= myRoot
-        local since = now - TIE.AttemptAt
-        local holds = nil
-        if not attemptNew and since >= REWRITE_MIN and since < REASSERT then holds = refIs(myRoot, part) end
         local written = false
-        if attemptNew or since >= REASSERT or (holds == false) then
-            if holds == false then TIE.RbFail = TIE.RbFail + 1 end
+        -- the ONLY writes: a new target, or a retry of a write the executor rejected (1s apart)
+        if attemptNew or (not same and now - TIE.AttemptAt >= RETRY_FAILED) then
             TIE.AttemptTo, TIE.AttemptRoot, TIE.AttemptAt = part, myRoot, now
             if writeRef(myRoot, part) then
                 written = true
-                -- self-check: a readback that disagrees with the write we just made = readback is useless here
-                if refIs(myRoot, part) == false then
-                    TIE.RbBad = true
-                    Report("tie readback can't confirm on this executor - re-assert every " .. REASSERT .. "s only")
-                end
+                TIE.Checked = false
                 TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
                 if not same then
                     if TIE.Watch then TIE.Watch:Disconnect() end
@@ -757,6 +755,16 @@ do
             elseif os.clock() - (TIE.FailNote or 0) > 5 then
                 TIE.FailNote = os.clock()
                 Report(sethiddenproperty and "tie write FAILED (rejected) - CFrame only" or "tie write FAILED: executor has no sethiddenproperty")
+            end
+        elseif same and not TIE.Checked and now - TIE.AttemptAt >= CHECK_AFTER then
+            -- report-only readback: never re-writes (re-writing is what kicked the phone)
+            TIE.Checked = true
+            if refIs(myRoot, part) == false then
+                TIE.RbFail = TIE.RbFail + 1
+                if os.clock() - (TIE.RbNote or 0) > 5 then
+                    TIE.RbNote = os.clock()
+                    Report("tie readback: RootRef isn't the target 0.5s after the write (not re-writing)")
+                end
             end
         end
         local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
@@ -1162,7 +1170,7 @@ end
 -- Every phase is fenced by 1.5s in the VOID, so the server view shows exactly where each phase starts/ends.
 -- Each phase runs PHASE_T s, 4 studs behind the target:
 --   1 cframe     CFrame + zero velocity every frame, NO tie            -> does a plain CFrame replicate?
---   2 tie+cframe tie (12-07f: readback-gated, >=0.1s / 0.5s) + CFrame (= m's glue) -> does the real glue replicate?
+--   2 tie+cframe tie (12-07h: ONE write) + CFrame (= m's glue) -> does the real glue replicate?
 --   3 tie only   placed ONCE, then ONLY the tie every frame, no CFrame -> server body moves with the target
 --                (owner walks) = the tie works; server body stays put = the tie does nothing
 --   4 untie      one untie write, then held 4 behind by CFrame 2s     -> does the server let go?
@@ -1245,7 +1253,7 @@ do
             end
             local r = getRoot(STAND)
             if phase ~= 4 and r then rb = readback(r) end
-            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. (TIE.RbBad and " (rb off)" or "") .. " rb " .. rb
+            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. " rb " .. rb
             if r then untie(r) end
             fence("after " .. phase)
         end
