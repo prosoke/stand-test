@@ -16,8 +16,8 @@ local COMMANDS = {
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
     { name="fix",                  desc="reset everything, back to the void" },
-    { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] (no name = you)" },
-    { name="tie",    arg="toggle", desc="tie on|off - off = CFrame-only glue (test if the server freezes the stand)" },
+    { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] [hidden|raw|engine] (no name = you)" },
+    { name="tie",    arg="toggle", desc="tie on|off|hidden|raw|engine - off = CFrame-only glue; a route = how the tie is written" },
 }
 local CMD_BY_NAME = {}
 for _, c in ipairs(COMMANDS) do CMD_BY_NAME[c.name] = c end
@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07h"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-07i"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -663,7 +663,13 @@ float.Parent = workspace
 --   * never anchored parts, AncestryChanged watcher, PlatformStand + FallingDown/Freefall off while tied
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
-    AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0 }
+    AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0,
+    Route = "hidden", Kicked = nil }
+-- write routes (pick with "tie <route>" or "tietest ... <route>"; one route per run, a kick ends the session):
+--   hidden = sethiddenproperty with the attribute-laundered handle (default, the PC-verified write)
+--   raw    = sethiddenproperty with the RAW part (the executor builds the ref)
+--   engine = setscriptable + a plain assignment of the raw part (the engine's own setter builds the ref)
+local TIE_ROUTES = { hidden = true, raw = true, engine = true }
 local tie, untie
 do
     local RETRY_FAILED, CHECK_AFTER = 1, 0.5
@@ -703,14 +709,22 @@ do
         return myRoot
     end
     local function writeRef(myRoot, part)
-        if not (sethiddenproperty and myRoot and part) then return false end
+        if not (myRoot and part) then return false end
+        if TIE.Route ~= "engine" and not sethiddenproperty then return false end
         if TIE.ScriptRoot ~= myRoot then
             TIE.ScriptRoot = myRoot
             pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
         end
-        local h = handle(part)
         TIE.Writes = TIE.Writes + 1
-        local ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        local ok
+        if TIE.Route == "raw" then
+            ok = (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", part))
+        elseif TIE.Route == "engine" then
+            ok = (pcall(function() myRoot.PhysicsRepRootRef = part end))
+        else
+            local h = handle(part)
+            ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
+        end
         if ok then TIE.OkWrites = TIE.OkWrites + 1 end
         return ok
     end
@@ -1152,10 +1166,25 @@ end
 -- so the next load toasts whatever was left there (anything but "idle" = where the connection died).
 --------------------------------------------------------------------
 local function Crumb(step)
-    if not writefile or TIE.Crumb == step then return end
+    if not writefile or TIE.Kicked or TIE.Crumb == step then return end
     TIE.Crumb = step
     pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " " .. tostring(step))
 end
+-- 12-07i: after a kick the phone keeps running this script behind the error popup, so a tietest walked on to
+-- phase 4 and overwrote the crumb (user: crumb said "tietest 4 untie", kick was at phase 2). On the kick
+-- message: write ONE final crumb (step + tie writes so far + route + message) and freeze it.
+pcall(function()
+    game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+        if TIE.Kicked or type(msg) ~= "string" or msg == "" then return end
+        local step = TIE.Crumb or "?"
+        TIE.Kicked = msg
+        if writefile then
+            pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " KICKED during [" .. step .. "] tie writes "
+                .. TIE.OkWrites .. "/" .. TIE.Writes .. " route " .. TIE.Route .. " tied " .. tostring(TIE.Tied)
+                .. " msg: " .. msg)
+        end
+    end)
+end)
 do
     local ok, prev = pcall(function() return isfile and readfile and isfile("stand_crumb.txt") and readfile("stand_crumb.txt") end)
     if ok and type(prev) == "string" and #prev > 0 and not prev:find(" idle$") then
@@ -1195,13 +1224,14 @@ do
         local okn, n = pcall(function() return v:GetFullName() end)
         return okn and n or tostring(v)
     end
-    function TieTest(plr, startPhase)
+    function TieTest(plr, startPhase, route)
         local gen = CmdGen
-        local wasOff = TIE.Off
+        local wasOff, wasRoute = TIE.Off, TIE.Route
         TIE.Off = false
+        if route then TIE.Route = route end
         Mode = "test"
         local results = {}
-        local function alive() return gen == CmdGen and plr.Parent ~= nil end
+        local function alive() return gen == CmdGen and plr.Parent ~= nil and not TIE.Kicked end
         local function fence(label)
             Crumb("tietest void " .. label)
             local t0 = os.clock()
@@ -1215,8 +1245,8 @@ do
         for phase = math.clamp(startPhase or 1, 1, 4), 4 do
             if not alive() then break end
             local name = NAMES[phase]
-            Crumb("tietest " .. phase .. " " .. name)
-            Report("tietest " .. phase .. "/4: " .. name)
+            Crumb("tietest " .. phase .. " " .. name .. " (" .. TIE.Route .. ")")
+            Report("tietest " .. phase .. "/4: " .. name .. " (route " .. TIE.Route .. ")")
             TIE.Writes, TIE.OkWrites, TIE.RbFail = 0, 0, 0
             local placed, rb = false, "-"
             local t0 = os.clock()
@@ -1257,7 +1287,7 @@ do
             if r then untie(r) end
             fence("after " .. phase)
         end
-        TIE.Off = wasOff
+        TIE.Off, TIE.Route = wasOff, wasRoute
         if gen == CmdGen then
             Mode = "void"
             Crumb("idle")
@@ -1388,17 +1418,27 @@ local function dispatch(raw)
         Report("tp -> " .. place)
         BikeTP(pos, place)
     elseif cmd == "tietest" then
-        local name, phase = words[2], tonumber(words[3])
-        if name and tonumber(name) then phase, name = tonumber(name), nil end
+        -- tietest [name] [phase] [hidden|raw|engine], any order
+        local name, phase, route
+        for i = 2, #words do
+            local w = words[i]
+            if w == "" then -- double space
+            elseif tonumber(w) then phase = tonumber(w)
+            elseif TIE_ROUTES[w:lower()] then route = w:lower()
+            else name = w end
+        end
         local p = name and gplr(name) or getOwner()
         if not p then Report("tietest: no player matches '" .. tostring(name) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = {}, nil, nil
-        Report("tietest on " .. p.Name .. " from phase " .. (phase or 1))
-        TieTest(p, phase)
+        Report("tietest on " .. p.Name .. " from phase " .. (phase or 1) .. " route " .. (route or TIE.Route))
+        TieTest(p, phase, route)
     elseif cmd == "tie" then
-        if arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
+        if arg and TIE_ROUTES[arg:lower()] then
+            untie(getRoot(STAND))
+            TIE.Route = arg:lower()
+        elseif arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
         if TIE.Off then untie(getRoot(STAND)) end
-        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or "ON (rootref)"))
+        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or ("ON (rootref, route " .. TIE.Route .. ")")))
     elseif cmd == "fix" then
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying = {}, nil, nil, false
         Busy, BusyBy = false, nil
