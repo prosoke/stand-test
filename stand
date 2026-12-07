@@ -16,8 +16,8 @@ local COMMANDS = {
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
     { name="fix",                  desc="reset everything, back to the void" },
-    { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] [hidden|raw|engine] (no name = you)" },
-    { name="tie",    arg="toggle", desc="tie on|off|hidden|raw|engine - off = CFrame-only glue; a route = how the tie is written" },
+    { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] [hidden|raw|engine] [writes/s] (no name = you)" },
+    { name="tie",    arg="toggle", desc="tie on|off|hidden|raw|engine|<writes/s>|once - off = CFrame-only; route = how; number = writes/s" },
 }
 local CMD_BY_NAME = {}
 for _, c in ipairs(COMMANDS) do CMD_BY_NAME[c.name] = c end
@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07i"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-07j"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -664,7 +664,11 @@ float.Parent = workspace
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
     AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0,
-    Route = "hidden", Kicked = nil }
+    Route = "hidden", Kicked = nil, Rate = nil }
+-- TIE.Rate (12-07j, test knob): nil = ONE write per target (12-07h). A number = re-write a FRESHLY laundered
+-- handle that many times a second while tied (Revenant writes one every call; that held on PC but kicked the
+-- phone at every frame; one write doesn't hold). Set with "tietest ... <rate>" or "tie <rate>" / "tie once".
+-- Capped at the stand's fps (FPSCAP = 30 by default) because it writes at most once a frame.
 -- write routes (pick with "tie <route>" or "tietest ... <route>"; one route per run, a kick ends the session):
 --   hidden = sethiddenproperty with the attribute-laundered handle (default, the PC-verified write)
 --   raw    = sethiddenproperty with the RAW part (the executor builds the ref)
@@ -685,6 +689,17 @@ do
         if not pcall(function() holder:SetAttribute(k, part) end) then return nil end
         local v = holder:GetAttribute(k)
         if v ~= nil and tostring(v) ~= "nil" then hcache[part] = v return v end
+        return nil
+    end
+    -- rate mode: a NEW handle every write (Revenant), from its own ring of keys (r1..r64) - never the per-part
+    -- "p" keys, so untie's cached Head handle is never touched
+    local ring = 0
+    local function freshHandle(part)
+        ring = ring % 64 + 1
+        local k = "r" .. ring
+        if not pcall(function() holder:SetAttribute(k, part) end) then return nil end
+        local v = holder:GetAttribute(k)
+        if v ~= nil and tostring(v) ~= "nil" then return v end
         return nil
     end
     -- true / false = what RootRef points at; nil = can't read it here
@@ -708,7 +723,7 @@ do
         end
         return myRoot
     end
-    local function writeRef(myRoot, part)
+    local function writeRef(myRoot, part, fresh)
         if not (myRoot and part) then return false end
         if TIE.Route ~= "engine" and not sethiddenproperty then return false end
         if TIE.ScriptRoot ~= myRoot then
@@ -722,7 +737,7 @@ do
         elseif TIE.Route == "engine" then
             ok = (pcall(function() myRoot.PhysicsRepRootRef = part end))
         else
-            local h = handle(part)
+            local h = fresh and freshHandle(part) or handle(part)
             ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
         end
         if ok then TIE.OkWrites = TIE.OkWrites + 1 end
@@ -770,7 +785,12 @@ do
                 TIE.FailNote = os.clock()
                 Report(sethiddenproperty and "tie write FAILED (rejected) - CFrame only" or "tie write FAILED: executor has no sethiddenproperty")
             end
-        elseif same and not TIE.Checked and now - TIE.AttemptAt >= CHECK_AFTER then
+        elseif same and TIE.Rate and now - TIE.AttemptAt >= 1 / TIE.Rate - 0.005 then
+            -- rate mode: was the last write still on when this one is due? (rbfail = how often it wasn't)
+            if refIs(myRoot, part) == false then TIE.RbFail = TIE.RbFail + 1 end
+            TIE.AttemptAt = now
+            if writeRef(myRoot, part, true) then written = true end
+        elseif same and not TIE.Rate and not TIE.Checked and now - TIE.AttemptAt >= CHECK_AFTER then
             -- report-only readback: never re-writes (re-writing is what kicked the phone)
             TIE.Checked = true
             if refIs(myRoot, part) == false then
@@ -1180,7 +1200,7 @@ pcall(function()
         TIE.Kicked = msg
         if writefile then
             pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " KICKED during [" .. step .. "] tie writes "
-                .. TIE.OkWrites .. "/" .. TIE.Writes .. " route " .. TIE.Route .. " tied " .. tostring(TIE.Tied)
+                .. TIE.OkWrites .. "/" .. TIE.Writes .. " route " .. TIE.Route .. " rate " .. tostring(TIE.Rate or "once") .. " tied " .. tostring(TIE.Tied)
                 .. " msg: " .. msg)
         end
     end)
@@ -1224,11 +1244,12 @@ do
         local okn, n = pcall(function() return v:GetFullName() end)
         return okn and n or tostring(v)
     end
-    function TieTest(plr, startPhase, route)
+    function TieTest(plr, startPhase, route, rate)
         local gen = CmdGen
-        local wasOff, wasRoute = TIE.Off, TIE.Route
+        local wasOff, wasRoute, wasRate = TIE.Off, TIE.Route, TIE.Rate
         TIE.Off = false
         if route then TIE.Route = route end
+        if rate then TIE.Rate = rate end
         Mode = "test"
         local results = {}
         local function alive() return gen == CmdGen and plr.Parent ~= nil and not TIE.Kicked end
@@ -1245,8 +1266,9 @@ do
         for phase = math.clamp(startPhase or 1, 1, 4), 4 do
             if not alive() then break end
             local name = NAMES[phase]
-            Crumb("tietest " .. phase .. " " .. name .. " (" .. TIE.Route .. ")")
-            Report("tietest " .. phase .. "/4: " .. name .. " (route " .. TIE.Route .. ")")
+            local how = TIE.Route .. " " .. (TIE.Rate and (TIE.Rate .. "/s") or "once")
+            Crumb("tietest " .. phase .. " " .. name .. " (" .. how .. ")")
+            Report("tietest " .. phase .. "/4: " .. name .. " (" .. how .. ")")
             TIE.Writes, TIE.OkWrites, TIE.RbFail = 0, 0, 0
             local placed, rb = false, "-"
             local t0 = os.clock()
@@ -1283,11 +1305,11 @@ do
             end
             local r = getRoot(STAND)
             if phase ~= 4 and r then rb = readback(r) end
-            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. " rb " .. rb
+            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. " rb " .. rb .. " [" .. TIE.Route .. " " .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. "]"
             if r then untie(r) end
             fence("after " .. phase)
         end
-        TIE.Off, TIE.Route = wasOff, wasRoute
+        TIE.Off, TIE.Route, TIE.Rate = wasOff, wasRoute, wasRate
         if gen == CmdGen then
             Mode = "void"
             Crumb("idle")
@@ -1418,27 +1440,34 @@ local function dispatch(raw)
         Report("tp -> " .. place)
         BikeTP(pos, place)
     elseif cmd == "tietest" then
-        -- tietest [name] [phase] [hidden|raw|engine], any order
-        local name, phase, route
+        -- tietest [name] [phase] [hidden|raw|engine] [rate], any order; 1st number = phase, 2nd = writes/s
+        local name, phase, route, rate
         for i = 2, #words do
             local w = words[i]
             if w == "" then -- double space
-            elseif tonumber(w) then phase = tonumber(w)
+            elseif tonumber(w) then
+                if phase then rate = math.clamp(tonumber(w), 1, 60) else phase = tonumber(w) end
             elseif TIE_ROUTES[w:lower()] then route = w:lower()
             else name = w end
         end
         local p = name and gplr(name) or getOwner()
         if not p then Report("tietest: no player matches '" .. tostring(name) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = {}, nil, nil
-        Report("tietest on " .. p.Name .. " from phase " .. (phase or 1) .. " route " .. (route or TIE.Route))
-        TieTest(p, phase, route)
+        Report("tietest on " .. p.Name .. " from phase " .. (phase or 1) .. " route " .. (route or TIE.Route)
+            .. " " .. ((rate or TIE.Rate) and ((rate or TIE.Rate) .. "/s") or "once"))
+        TieTest(p, phase, route, rate)
     elseif cmd == "tie" then
         if arg and TIE_ROUTES[arg:lower()] then
             untie(getRoot(STAND))
             TIE.Route = arg:lower()
+        elseif arg and tonumber(arg) then
+            TIE.Rate = math.clamp(tonumber(arg), 1, 60)
+        elseif arg and arg:lower() == "once" then
+            TIE.Rate = nil
         elseif arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
         if TIE.Off then untie(getRoot(STAND)) end
-        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or ("ON (rootref, route " .. TIE.Route .. ")")))
+        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or ("ON (rootref, route " .. TIE.Route .. ", "
+            .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. ")")))
     elseif cmd == "fix" then
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying = {}, nil, nil, false
         Busy, BusyBy = false, nil
