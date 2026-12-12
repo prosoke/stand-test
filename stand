@@ -9,7 +9,8 @@ getgenv().Settings = {
 --==================================================================
 -- arg: "player" | "players" | "place" | nil   (drives the bar's autocomplete)
 local COMMANDS = {
-    { name="summon",               desc="float behind you" },
+    { name="summon",               desc="follow you on your right (CFrame, no fly)" },
+    { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Headbop Edit, 3 Take the L (summons first)" },
     { name="m",      arg="players", desc="kill the target(s) with the current mode (default Melee Kill) every life until unm" },
     { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
     { name="knock",  arg="player",  desc="hit them with the current mode until knocked (no stomp), then back to the void" },
@@ -526,8 +527,8 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     VOID.Used = now
     return VOID.Spot
 end
-local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-12k"
+local SLOT = CFrame.new(3.5, 0, 0)   -- summon (12-12o): CFrame at the owner's RIGHT side, same height (was a hover 2 up behind)
+local BUILD = "12-12o"
 warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
@@ -633,13 +634,33 @@ do
             return old(self, ...)
         end))
     end)
+    -- anti-AFK. 12-12m: the idle kick handler is switched off directly when the executor can (getconnections);
+    -- the old fake RIGHT-CLICK (VirtualUser Button2, held 1s) is only the fallback - it was the stand's only
+    -- simulated input and a suspect for the stray blocking
+    local afkOff = false
     pcall(function()
+        if not getconnections then return end
+        for _, c in ipairs(getconnections(STAND.Idled)) do
+            if c.Disable then c:Disable() elseif c.Disconnect then c:Disconnect() end
+            afkOff = true
+        end
+    end)
+    if not afkOff then pcall(function()
         local vu = game:GetService("VirtualUser")
         STAND.Idled:Connect(function()
             vu:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
             task.wait(1)
             vu:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
         end)
+    end) end
+    -- 12-12m NO BLOCK (user: "the stand blocks for no reason, remove it"): the stand never wants to block (blocking =
+    -- can't attack + walkspeed 5, docs/REMOTES.md). Whatever starts it (DH's mobile Block button, a stray input),
+    -- BodyEffects.Block showing up on the stand = release it ("Block", false = the desired state), 0.3s apart.
+    RS.Heartbeat:Connect(function()
+        local be = STAND.Character and STAND.Character:FindFirstChild("BodyEffects")
+        if be and be:FindFirstChild("Block") and CanSend("unblock", 0.3) then
+            pcall(function() MainEvent:FireServer("Block", false) end)
+        end
     end)
 end
 
@@ -954,9 +975,17 @@ local function BuyItem(prefix, done, timeout)
     local shop = ig and ig:FindFirstChild("Shop")
     local item
     if shop then
+        -- 12-12l: ammo items carry the pack size FIRST ("20 [Shotgun Ammo] - $68", docs/BAG.md), so a starts-with
+        -- match never found "[Flamethrower Ammo]" / "[AUG Ammo]". Starts-with first, then the name anywhere (plain
+        -- find, like Revenant's shop lookup). "[Flamethrower]" can't hit "[Flamethrower Ammo]" (the "]" differs).
         local p = prefix:lower()
         for _, m in ipairs(shop:GetChildren()) do
             if m.Name:lower():sub(1, #p) == p then item = m break end
+        end
+        if not item then
+            for _, m in ipairs(shop:GetChildren()) do
+                if m.Name:lower():find(p, 1, true) then item = m break end
+            end
         end
     end
     if not item then buyFail(prefix, "shop item not found: " .. prefix) return false end
@@ -1001,7 +1030,7 @@ local function BuyItem(prefix, done, timeout)
 end
 
 --------------------------------------------------------------------
--- SUMMON: float behind the owner with the hover animation
+-- SUMMON (12-12o: CFrame follow at the owner's right, see below; the hover track is only stopped now)
 --------------------------------------------------------------------
 local Anim = { hover = nil, hum = nil }
 local function hoverOn()
@@ -1021,6 +1050,90 @@ end
 local function hoverOff()
     local t = Anim.hover
     if t and t.IsPlaying then pcall(function() t:Stop(0.25) end) end
+end
+
+--------------------------------------------------------------------
+-- 12-12o SUMMON = CFRAME FOLLOW at the owner's right (user: "no walk, follow like the cframe one, no fly"): every
+-- frame the root goes onto owner.CFrame * SLOT (3.5 right, same height) + zero velocity, Running state, no hover.
+-- EMOTES (".emote 1-3", user's catalog emotes) = REVENANT AUTO EMOTE, 1:1: the catalog id is an emote asset (type
+-- 61, LoadAnimation can't play it) -> game:GetObjects("rbxassetid://id")[1] = the Animation with the REAL id
+-- (fallback: a raw Animation of the id). Loaded on the Animator (fallback Humanoid), Looped, Action4, and EVERY
+-- frame: every other track stopped, the emote re-played if it stopped, Looped / Action4 / weight 1 re-asserted;
+-- respawn = rebuilt on the new body. Held while summoned; ".emote stop" or any other mode ends it.
+--------------------------------------------------------------------
+Anim.Emotes = {
+    { Name = "Pumpkin King", Id = "105381637724646" },
+    { Name = "Headbop Edit", Id = "103521765266622" },
+    { Name = "Take the L",   Id = "122624487269599" },
+}
+Anim.AE = { N = nil, Anim = nil, Resolving = false, Track = nil, Hum = nil, Gen = 0 }
+do
+    local AE = Anim.AE
+    local function resolveAnim()
+        if AE.Anim or AE.Resolving or not AE.N then return end
+        AE.Resolving = true
+        local id, gen = Anim.Emotes[AE.N].Id, AE.Gen
+        task.spawn(function()
+            local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+            local an
+            if ok and objs and objs[1] and objs[1]:IsA("Animation") and objs[1].AnimationId ~= "" then
+                an = objs[1]
+            else
+                an = Instance.new("Animation")
+                an.AnimationId = "rbxassetid://" .. id
+            end
+            if gen == AE.Gen then AE.Anim = an end   -- a newer .emote replaced this one meanwhile: drop it
+            AE.Resolving = false
+        end)
+    end
+    local function trackOff()
+        if AE.Track then local t = AE.Track pcall(function() t:Stop(0.15) end) end
+        AE.Track, AE.Hum = nil, nil
+    end
+    function Anim.EmoteStop()
+        AE.N, AE.Anim, AE.Resolving, AE.Gen = nil, nil, false, AE.Gen + 1
+        trackOff()
+    end
+    function Anim.EmoteSet(n)
+        Anim.EmoteStop()
+        AE.N = n
+        resolveAnim()
+    end
+    function Anim.EmoteForce()   -- every Heartbeat while an emote is on (Revenant aeForce)
+        if not AE.N then return end
+        local hum = getHum(STAND)
+        local animator = hum and hum:FindFirstChildOfClass("Animator")
+        if not animator then return end
+        if not AE.Anim then resolveAnim() return end
+        if AE.Hum ~= hum then trackOff() end
+        if not AE.Track then
+            local ok, track = pcall(function() return animator:LoadAnimation(AE.Anim) end)
+            if not ok or not track then ok, track = pcall(function() return hum:LoadAnimation(AE.Anim) end) end
+            if not ok or not track then return end
+            track.Looped = true
+            pcall(function() track.Priority = Enum.AnimationPriority.Action4 end)
+            AE.Track, AE.Hum = track, hum
+        end
+        local track = AE.Track
+        for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+            if tr ~= track then pcall(function() tr:Stop(0) end) end
+        end
+        if not track.IsPlaying then pcall(function() track:Play(0.1) end) end
+        pcall(function()
+            track.Looped = true
+            track.Priority = Enum.AnimationPriority.Action4
+            track:AdjustWeight(1, 0.1)
+        end)
+    end
+    function Anim.Follow(r, hum, o)
+        hoverOff()
+        untie(r)
+        if hum.Sit then hum.Sit = false end
+        if hum:GetState() ~= Enum.HumanoidStateType.Running then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
+        r.CFrame = o.CFrame * SLOT
+        still(r)
+        Anim.EmoteForce()
+    end
 end
 
 --------------------------------------------------------------------
@@ -1306,10 +1419,15 @@ do
         local v = inv and inv:FindFirstChild(name)
         return v and tonumber(v.Value) or nil
     end
-    local function buyAsync(prefix, done)   -- one shop trip in the background (BuyItem owns the body)
+    -- one shop trip in the background (BuyItem owns the body). 12-12l: a failed buy (not found / can't afford /
+    -- didn't land) waits 5s before the next try - it used to retry every frame = the stand flickering in the void
+    local BuyWait = {}
+    local function buyAsync(prefix, done)
+        if os.clock() < (BuyWait[prefix] or 0) then return end
         MELEE.Buying = true
         task.spawn(function()
-            BuyItem(prefix, done, 8)
+            local ok = BuyItem(prefix, done, 8)
+            if not ok then BuyWait[prefix] = os.clock() + 5 end
             MELEE.Buying = false
         end)
     end
@@ -2052,6 +2170,7 @@ RS.Heartbeat:Connect(function()
         untie(TIE.TieRoot or r)
     end
     if not (r and hum) or Busy then return end
+    if Mode ~= "follow" and Anim.AE.N then Anim.EmoteStop() end   -- emotes only while summoned
 
     if Mode == "test" then
         hoverOff()   -- TieTest owns the body
@@ -2061,13 +2180,9 @@ RS.Heartbeat:Connect(function()
     elseif Mode == "follow" then
         local o = getRoot(getOwner())
         if o and SanePart(o) then
-            untie(r)
-            if hum.Sit then hum.Sit = false end
-            if hum:GetState() ~= Enum.HumanoidStateType.Running then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
-            r.CFrame = o.CFrame * SLOT
-            still(r)
-            hoverOn()
+            Anim.Follow(r, hum, o)   -- 12-12o: CFrame at the owner's right (no hover, no walk)
         else
+            Anim.EmoteStop()
             hide(r)   -- owner gone / respawning: wait in the void
         end
     else
@@ -2156,7 +2271,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, power, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, power, tie, tietest")
         return
     end
     local words = line:split(" ")
@@ -2167,6 +2282,23 @@ local function dispatch(raw)
         setView(nil)
         Mode = "follow"
         Report("summon")
+    elseif cmd == "emote" then
+        local a = arg and arg:lower()
+        if a == "stop" or a == "off" then Anim.EmoteStop() Report("emote stopped") return end
+        local n = tonumber(a)
+        if not (n and Anim.Emotes[n]) then
+            local list = {}
+            for i, e in ipairs(Anim.Emotes) do list[#list + 1] = i .. " = " .. e.Name end
+            Report("emote 1-" .. #Anim.Emotes .. " (" .. table.concat(list, ", ") .. "), emote stop")
+            return
+        end
+        if Mode ~= "follow" then   -- emotes happen next to you: summon first
+            MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "kill"
+            setView(nil)
+            Mode = "follow"
+        end
+        Anim.EmoteSet(n)
+        Report("emote " .. n .. ": " .. Anim.Emotes[n].Name)
     elseif cmd == "m" or cmd == "fm" then
         local list, names = {}, {}
         for i = 2, #words do
