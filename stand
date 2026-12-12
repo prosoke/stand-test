@@ -22,6 +22,7 @@ local COMMANDS = {
     { name="fix",                  desc="reset everything, back to the void" },
     { name="void",   arg="toggle",  desc="void far|deep|safe - far = Revenant default Far Void (default), deep = Deep Void, safe = finite 150k" },
     { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] [hidden|raw|engine] [writes/s] (no name = you)" },
+    { name="power",  arg="toggle", desc="power on|off - Revenant full power while killing (default on); off = the verified light flow" },
     { name="tie",    arg="toggle", desc="tie on|off|hidden|raw|engine|<writes/s>|once - off = CFrame-only; route = how; number = writes/s" },
 }
 local CMD_BY_NAME = {}
@@ -526,7 +527,7 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     return VOID.Spot
 end
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-12i"
+local BUILD = "12-12k"
 warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
@@ -691,7 +692,7 @@ end
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
     AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0,
-    Route = "ref", Kicked = nil, Rate = nil, Script = false, Fresh = false }
+    Route = "ref", Power = true, Kicked = nil, Rate = nil, Script = false, Fresh = false }
 -- 12-12b ROUTE "ref" (DEFAULT). User 12-12: "use how they apply the tie but use our new tie method". Our property
 -- (PhysicsRepRootRef via the attribute-laundered handle), but run with skido / moonstand's flow:
 --   * write EVERY call to tie() = every frame while glued (theirs: every Heartbeat). No once-per-target, no timer,
@@ -897,7 +898,9 @@ do
                 end
             end
         end
-        local hum = (not skidoFlow) and myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")   -- skido: no lock
+        -- humanoid lock (Revenant PR.lockHum): PlatformStand + no FallingDown / Freefall while tied. 12-12j: back on with
+        -- POWER (user: the phone kick was setscriptable + a new handle every write, not this); "power off" = skido no-lock
+        local hum = (not skidoFlow or TIE.Power) and myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
         if hum then
             if TIE.LockedHum ~= hum then
                 pcall(function()
@@ -1218,14 +1221,23 @@ do
 
     -- second pin on RenderStepped so the stand never draws a frame off their back (Revenant Knife Light);
     -- PinCF = the void hold's fixed spot (no tie)
-    RS.RenderStepped:Connect(function()
+    local function pinNow(phase)
         if Mode ~= "melee" or Busy then return end
+        if phase ~= "rs" and not TIE.Power then return end
         local r = getRoot(STAND)
         if not r then return end
         local tRoot = MELEE.PinRoot
+        -- POWER (Revenant MeleeKill / NormalKill Stepped): pre-physics tie re-assert onto the same part (cached
+        -- handle, no setscriptable) so the server's correction never lands between Heartbeats
+        if phase == "st" and tRoot and TIE.Tied and TIE.TieRoot == r and TIE.TiedTo and TIE.TiedTo.Parent then
+            tie(r, TIE.TiedTo)
+        end
         if tRoot then
             if tRoot.Parent and SanePart(tRoot) then
-                if MELEE.PinOff then   -- melee: their (anti-desync) body + this frame's standoff offset
+                local pf = MELEE.PinFlame
+                if pf and MELEE.FlameCFn and pf.Torso.Parent then   -- flame: nozzle over their torso, re-aimed
+                    r.CFrame = MELEE.FlameCFn(r, pf.Torso.Position, pf.Noz)
+                elseif MELEE.PinOff then   -- melee: their (anti-desync) body + this frame's standoff offset
                     local live = tRoot.Position
                     local base = (MK.Hrp == tRoot and MK.Real and (live - MK.Real).Magnitude >= MK.DesyncJump) and MK.Real or live
                     local p = base + MELEE.PinOff
@@ -1239,7 +1251,13 @@ do
             r.CFrame = MELEE.PinCF
             still(r)
         end
+    end
+    RS.RenderStepped:Connect(function() pinNow("rs") end)
+    RS.Stepped:Connect(function() pinNow("st") end)   -- POWER: pre-physics
+    pcall(function()   -- POWER: the LAST write before the frame renders (after the character + camera update)
+        RS:BindToRenderStep("StandPinLast", Enum.RenderPriority.Last.Value, function() pinNow("last") end)
     end)
+    MELEE.PinNow = pinNow
     -- put the stand on the target for this frame. Normal = tie + CFrame on their live root. VOID HOLD (12-07g):
     -- their rendered root is NaN / past 1e5 now or was in the last VOID_HOLD s (Moon / skido / deep voids,
     -- flick voids that alternate every frame). Tying would measure our offset against that broken spot and
@@ -1341,6 +1359,21 @@ do
         local off = cf:PointToWorldSpace(rel) - torsoPos
         return cf - Vector3.new(off.X, 0, off.Z)
     end
+    MELEE.FlameCFn = flameCF
+    -- 12-12k CAMERA AIM (flame didn't fire on the phone): a touch client's gun script can aim from the screen
+    -- centre (camera ray) instead of Mouse.Hit / getAim, and the stand's camera was watching the target from
+    -- behind = the flame went sideways. While burning, the camera sits at the nozzle looking at their torso, as
+    -- the very last write before the frame renders (after the camera module), so every aim path hits the torso.
+    pcall(function()
+        RS:BindToRenderStep("StandFlameCam", Enum.RenderPriority.Last.Value + 1, function()
+            local fa, pf = MELEE.FlameAim, MELEE.PinFlame
+            local cam = workspace.CurrentCamera
+            if not (fa and fa.Parent and cam) then return end
+            local from = (pf and pf.Noz and pf.Noz.Parent and pf.Noz.Position) or (fa.Position + Vector3.new(0, FL.Height, 0))
+            from = from + Vector3.new(0, 1.5, 0)
+            if (from - fa.Position).Magnitude > 1 then cam.CFrame = CFrame.lookAt(from, fa.Position) end
+        end)
+    end)
     local function flameOff(char)
         MELEE.FlameAim = nil
         local f = char and char:FindFirstChild(FL.Tool)
@@ -1390,9 +1423,11 @@ do
         toolsAway(char, flame)
         if flame.Parent ~= char then pcall(function() hum:EquipTool(flame) end) end
         local torso = tc:FindFirstChild("UpperTorso") or tRoot
+        local noz = flame.Parent == char and nozzleOf(flame) or nil
         tie(r, tRoot)
-        r.CFrame = flameCF(r, torso.Position, flame.Parent == char and nozzleOf(flame) or nil)
+        r.CFrame = flameCF(r, torso.Position, noz)
         still(r)
+        MELEE.PinRoot, MELEE.PinFlame = tRoot, { Torso = torso, Noz = noz }   -- RenderStepped / Stepped / Last re-pins
         if flame.Parent == char then
             MELEE.FlameAim = torso
             pcall(function() flame:Activate() end)
@@ -1580,7 +1615,7 @@ do
     end
 
     function stepMelee(r, hum, char)
-        MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinOff = nil, nil, nil, nil
+        MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinOff, MELEE.PinFlame = nil, nil, nil, nil, nil
         if MELEE.FlameAim then MELEE.FlameAim = nil end   -- flameStep re-sets it on a frame it actually burns
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
@@ -2050,6 +2085,28 @@ RS.Heartbeat:Connect(function()
 end)
 
 --------------------------------------------------------------------
+-- 12-12j POWER (user: "enable the full power from Revenant's flagships"; the phone kick was setscriptable + a new
+-- handle every write). While m / fm / knock / bring runs: Revenant setFastReplication = S2PhysicsSenderRate 60
+-- (Gun Kill: 240, its physics_sender_rate) + fps uncapped; restored (15 + the FPSCAP setting) when the stand goes
+-- back to the void. Plus (in the TIE / MELEE blocks): humanoid lock while tied, Stepped tie + pin re-assert,
+-- RenderPriority.Last pin. "power off" = the verified 12-12b flow (one tie write a Heartbeat, no lock, no boost).
+--------------------------------------------------------------------
+do
+    local cur, defFps = nil, (S.FPSCAP == true and 30) or tonumber(S.FPSCAP) or 60
+    local function apply(rate)
+        if rate == cur then return end
+        cur = rate
+        if setfflag then pcall(setfflag, "S2PhysicsSenderRate", rate or "15") end
+        if setfpscap then pcall(setfpscap, rate and 0 or defFps) end
+    end
+    RS.Heartbeat:Connect(function()
+        local want = nil
+        if TIE.Power and Mode == "melee" and not Busy then want = MELEE.Style == "gun" and "240" or "60" end
+        apply(want)
+    end)
+end
+
+--------------------------------------------------------------------
 -- ANTI STOMP (12-12d, Revenant Misc > Anti Stomp, user: "on by default, can't disable it"): the moment the
 -- stand is knocked, force a reset so it respawns instead of lying there getting stomped. No command or setting
 -- turns it off. Revenant forceReset: Dead state + Health 0 + BreakJoints. No untie write on the dying body
@@ -2099,7 +2156,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, power, tie, tietest")
         return
     end
     local words = line:split(" ")
@@ -2181,6 +2238,11 @@ local function dispatch(raw)
             .. " " .. ((rate or TIE.Rate) and ((rate or TIE.Rate) .. "/s") or "once")
             .. (((script == nil) and TIE.Script or script) and " script" or " noscript"))
         TieTest(p, phase, route, rate, script)
+    elseif cmd == "power" then
+        local a = arg and arg:lower()
+        if a == "on" or a == "off" then TIE.Power = a == "on" end
+        Report("power " .. (TIE.Power and "ON (send rate 60/240 + fps uncap while killing, humanoid lock, 3 pins a frame)"
+            or "OFF (verified 12-12b flow: one tie write a Heartbeat, no lock, no boost)"))
     elseif cmd == "tie" then
         if arg and TIE_ROUTES[arg:lower()] then
             untie(getRoot(STAND))
