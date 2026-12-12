@@ -11,7 +11,10 @@ getgenv().Settings = {
 local COMMANDS = {
     { name="summon",               desc="float behind you" },
     { name="m",      arg="players", desc="buy a knife and kill the target(s) every life until unm" },
-    { name="unm",                  desc="stop the knife, back to the void" },
+    { name="fk",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
+    { name="knock",  arg="player",  desc="knife them until knocked (no stomp), then back to the void" },
+    { name="bring",  arg="player",  desc="knock, grab and carry them to you, drop" },
+    { name="unm",                  desc="stop the knife / fk / knock / bring, back to the void" },
     { name="view",   arg="player", desc="spectate a target" },
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
@@ -492,8 +495,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-12b"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-12c"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / fk: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -986,8 +989,9 @@ end
 -- Stomp = Revenant rule: tie only to APPROACH (STOMP_SETTLE s to the first unanchored torso), then untie and
 -- fire "Stomp" on a plain CFrame pin, so the kill never lands while tied (a held tie sticks to the corpse).
 --------------------------------------------------------------------
-local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil, PinCF = nil,
-    Last = { Char = nil, CF = nil }, VoidChar = nil, VoidAt = 0, VoidNote = 0 }
+local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil, PinCF = nil, PinHum = nil,
+    Last = { Char = nil, CF = nil }, VoidChar = nil, VoidAt = 0, VoidNote = 0,
+    Kind = "light" }   -- "light" = m (Knife Light), "fast" = fk (Fast Kill), "knock" = knock / bring (no stomp)
 local stepMelee
 do
     local STANDOFF, TAP_GAP = 1.5, 0.1          -- Knife Light: 1.5 studs on their back, 10 taps/s (send limiter)
@@ -1012,6 +1016,95 @@ do
         return CFrame.lookAt(pos, pos + flat)
     end
     local function backCF(tRoot) return backAt(tRoot.CFrame) end
+
+    ----------------------------------------------------------------
+    -- FAST KILL (12-12c, ported from Revenant, VERIFIED there 5/5 hits + FF pre-fire 3/3). Knife CHARGE
+    -- (Activate, no Deactivate) from the void; only inside the swing's hit window (track 3033717454,
+    -- TimePosition 1.0-1.6 = where the server lands the charged hit) do we tie + sit DEPTH under their feet
+    -- facing up. Outside it: hide() = untie (one Head write, only if tied) + void, and charge again.
+    -- PHONE RULES kept (STAND-MOBILE-TIE.md 12-12b): the tie is the stand's own tie() (ref route, cached handle,
+    -- once per Heartbeat). NOT ported from Revenant: its Stepped + deferred re-pins (3 tie writes a frame,
+    -- never tried on the phone), setFastReplication (setfflag sender rate + ImprovedPhysicsReplication off +
+    -- fps uncap), FallenPartsDestroyHeight = NaN, the NaN / Deep Void evades, C-Sync.
+    ----------------------------------------------------------------
+    local FAST = { From = 1.0, To = 1.6, Rate = 0.15, Len = 2.2, Anim = "3033717454", Depth = 1.5, PreHit = 1.36,
+        Last = 0, SwingAt = nil, SwingAn = nil, SwingConn = nil }
+    local UP = CFrame.Angles(math.pi / 2, 0, 0)
+    local function underCF(tRoot, tHum)   -- Revenant Normal Kill spot: DEPTH below their feet, looking up
+        local feet = tRoot.Position.Y - ((tonumber(tHum.HipHeight) or 2) + tRoot.Size.Y / 2)
+        local pos = Vector3.new(tRoot.Position.X, feet - FAST.Depth, tRoot.Position.Z)
+        local look = tRoot.CFrame.LookVector
+        local flat = Vector3.new(look.X, 0, look.Z)
+        flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
+        return CFrame.lookAt(pos, pos + flat) * UP
+    end
+    -- seconds since our knife charge track started (AnimationPlayed, so nothing that stops tracks blinds it)
+    local function swingTime(hum)
+        local an = hum:FindFirstChildOfClass("Animator") or hum
+        if FAST.SwingAn ~= an then
+            if FAST.SwingConn then FAST.SwingConn:Disconnect() end
+            FAST.SwingAn, FAST.SwingAt = an, nil
+            FAST.SwingConn = an.AnimationPlayed:Connect(function(tr)
+                local a = tr.Animation
+                if a and a.AnimationId:find(FAST.Anim, 1, true) then FAST.SwingAt = os.clock() end
+            end)
+        end
+        local t = FAST.SwingAt and os.clock() - FAST.SwingAt
+        if t and t < FAST.Len then return t end
+        return nil
+    end
+    -- spawn shield clock (Revenant GunKill.ShieldEnd, live 12-08): the last ForceField drops ~4.82s after it was
+    -- added (4.95s after the body appears if we never saw it arrive). Client reads only.
+    local spawns = setmetatable({}, { __mode = "k" })
+    local function track(p)
+        p.CharacterAdded:Connect(function(c)
+            local sp = { char = c, at = os.clock(), ffAt = c:FindFirstChildOfClass("ForceField") and os.clock() or nil }
+            spawns[p] = sp
+            c.ChildAdded:Connect(function(ch) if ch:IsA("ForceField") then sp.ffAt = os.clock() end end)
+        end)
+    end
+    for _, p in ipairs(Players:GetPlayers()) do track(p) end
+    Players.PlayerAdded:Connect(track)
+    local function shieldEnd(p)
+        local sp = spawns[p]
+        if not (sp and sp.char == p.Character) then return nil end
+        return sp.ffAt and sp.ffAt + 4.82 or sp.at + 4.95
+    end
+    local function ping()
+        local ok, ms = pcall(function()
+            return tonumber(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValueString():match("[%d%.]+"))
+        end)
+        if ok and ms and ms > 0 then return ms / 1000 end
+        local ok2, sec = pcall(function() return STAND:GetNetworkPing() end)
+        return (ok2 and sec and sec > 0) and sec or 0
+    end
+    -- one Fast Kill frame. shielded = their spawn ForceField is still up (pre-fire: swing early so the hit
+    -- lands just after it drops). Returns nothing; owns the body this frame.
+    local function fastStep(r, hum, char, knife, tRoot, tHum, shielded, target)
+        toolsAway(char, knife)
+        if knife.Parent ~= char then
+            if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
+            hide(r)
+            return
+        end
+        local tp = swingTime(hum)
+        if tp and tp >= FAST.From and tp <= FAST.To then
+            tie(r, tRoot)                     -- the hit window: tied, under their feet
+            r.CFrame = underCF(tRoot, tHum)
+            still(r)
+            MELEE.PinRoot, MELEE.PinHum = tRoot, tHum
+            return
+        end
+        hide(r)                               -- charging / recovering: untie once + wait in the void
+        if tp or os.clock() - FAST.Last < FAST.Rate then return end
+        if shielded then
+            local fe = shieldEnd(target)
+            if not fe or os.clock() < fe - (FAST.PreHit + ping()) then return end
+        end
+        FAST.Last = os.clock()
+        pcall(function() knife:Activate() end)   -- press = start the charge
+    end
+    MELEE.ShieldEnd = shieldEnd
     -- second pin on RenderStepped so the stand never draws a frame off their back (Revenant Knife Light);
     -- PinCF = the void hold's fixed spot (no tie)
     RS.RenderStepped:Connect(function()
@@ -1020,7 +1113,10 @@ do
         if not r then return end
         local tRoot = MELEE.PinRoot
         if tRoot then
-            if tRoot.Parent and SanePart(tRoot) then r.CFrame = backCF(tRoot) still(r) end
+            if tRoot.Parent and SanePart(tRoot) then
+                r.CFrame = MELEE.PinHum and underCF(tRoot, MELEE.PinHum) or backCF(tRoot)
+                still(r)
+            end
         elseif MELEE.PinCF then
             r.CFrame = MELEE.PinCF
             still(r)
@@ -1065,7 +1161,7 @@ do
     end
 
     function stepMelee(r, hum, char)
-        MELEE.PinRoot, MELEE.PinCF = nil, nil
+        MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum = nil, nil, nil
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
         if not (MELEE.Target and MELEE.Target.Parent) then MELEE.Target = q[1]; View = q[1] end
@@ -1079,8 +1175,15 @@ do
         local tc = t.Character
         local tRoot = tc and tc:FindFirstChild("HumanoidRootPart")
         local tHum = tc and tc:FindFirstChildOfClass("Humanoid")
-        if not (tRoot and tHum) or tHum.Health <= 0 or flag(tc, "SDeath") or flag(tc, "Dead")
-            or tc:FindFirstChildOfClass("ForceField") then
+        local shielded = tc and tc:FindFirstChildOfClass("ForceField") ~= nil
+        if not (tRoot and tHum) or tHum.Health <= 0 or flag(tc, "SDeath") or flag(tc, "Dead") then
+            MELEE.Stomp = nil
+            hide(r)
+            rotate()
+            return
+        end
+        if shielded and not (MELEE.Kind == "fast" and #q < 2 and SanePart(tRoot) and shieldEnd(t)) then
+            -- shielded: wait in the void (fk with ONE target pre-fires instead, see fastStep)
             MELEE.Stomp = nil
             hide(r)
             rotate()
@@ -1114,7 +1217,12 @@ do
             return
         end
 
-        -- knocked: stomp
+        -- knocked: stomp (knock / bring: never stomp, just wait in the void; their routine takes it from here)
+        if flag(tc, "K.O") and MELEE.Kind == "knock" then
+            MELEE.Stomp = nil
+            hide(r)
+            return
+        end
         if flag(tc, "K.O") then
             local st = MELEE.Stomp
             if not st or st.Char ~= tc then
@@ -1138,6 +1246,13 @@ do
             return
         end
         MELEE.Stomp = nil
+
+        -- standing, FAST KILL (fk): void target = wait (the under-feet spot needs their real position)
+        if MELEE.Kind == "fast" then
+            if voidHold then hide(r) return end
+            fastStep(r, hum, char, knife, tRoot, tHum, shielded, t)
+            return
+        end
 
         -- standing: KNIFE LIGHT (Revenant, user-verified). Equip the knife, then stay glued on their back:
         -- tie + CFrame every frame (the tie is what puts us there on the SERVER, i.e. on everyone else's
@@ -1231,6 +1346,83 @@ local function BikeTP(pos, placeName)
         task.wait()
     end
     finish(live() and ("tp: dropped you at " .. placeName))
+end
+
+--------------------------------------------------------------------
+-- KNOCK / BRING (12-12c, Revenant Target > Knock / Bring flow):
+--   knock = Knife Light on them (m's strike) with the stomp OFF until they're K.O (or dead / gone / 30s),
+--           then back to the void.
+--   bring = knock first if they aren't down (25s), then stand 3.5 over their torso firing MainEvent
+--           "Grabbing" every 0.3s until GRABBING_CONSTRAINT shows up (6s), carry them to the OWNER, settle 0.4s,
+--           fire "Grabbing" again to drop, back to the void.
+-- Untied the whole grab + carry (CFrame only, like Revenant). Any new command cancels it (CmdGen).
+--------------------------------------------------------------------
+do
+    local function grabbed(tc)
+        local me = STAND.Character
+        return (tc:FindFirstChild("GRABBING_CONSTRAINT") or (me and me:FindFirstChild("GRABBING_CONSTRAINT", true))) ~= nil
+    end
+    function MELEE.Act(p, bring)
+        local gen = CmdGen
+        local kind = bring and "bring" or "knock"
+        local function live() return gen == CmdGen and p.Parent ~= nil end
+        local function knocked() return flag(p.Character, "K.O") end
+        local function gone()
+            local c = p.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            return not (c and h) or h.Health <= 0 or flag(c, "SDeath") or flag(c, "Dead")
+        end
+        local function done(msg)
+            if gen ~= CmdGen then return end
+            MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "light"
+            setView(nil)
+            Mode = "void"
+            if msg then Report(msg) end
+        end
+        -- 1. knock (skipped if they're already down)
+        if not knocked() then
+            MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = { p }, p, nil, "knock"
+            View = p
+            Mode = "melee"
+            local t1 = os.clock() + (bring and 25 or 30)
+            while live() and os.clock() < t1 and not knocked() and not gone() do task.wait(0.1) end
+            if not live() then return end
+            if not knocked() then done(kind .. ": couldn't knock " .. p.Name) return end
+        end
+        if not bring then done("knocked " .. p.Name) return end
+        -- 2. grab: Busy owns the body (the Heartbeat loop stands down)
+        local me = {}
+        Busy, BusyBy = true, me
+        local function release() if BusyBy == me then Busy, BusyBy = false, nil end end
+        untie(getRoot(STAND))
+        toolsAway(STAND.Character)   -- a held tool blocks the grab
+        local tc = p.Character
+        local torso = tc and (tc:FindFirstChild("UpperTorso") or tc:FindFirstChild("Torso"))
+        if not torso then release() done("bring: " .. p.Name .. " has no torso") return end
+        local t1 = os.clock() + 6
+        while live() and os.clock() < t1 and torso.Parent and not grabbed(tc) do
+            local r = getRoot(STAND)
+            if r then r.CFrame = CFrame.new(torso.Position + Vector3.new(0, 3.5, 0)) still(r) end
+            if CanSend("grab", 0.3) then pcall(function() MainEvent:FireServer("Grabbing", false) end) end
+            RS.Heartbeat:Wait()
+        end
+        if not (live() and grabbed(tc)) then release() done(live() and ("bring: grab didn't land on " .. p.Name)) return end
+        -- 3. carry to the owner (3 in front of them), settle, drop
+        local function hold(sec)
+            local te = os.clock() + sec
+            while live() and os.clock() < te do
+                local r, o = getRoot(STAND), getRoot(getOwner())
+                if r and o then r.CFrame = o.CFrame * CFrame.new(0, 0, -3) still(r) end
+                RS.Heartbeat:Wait()
+            end
+        end
+        if not getRoot(getOwner()) then release() done("bring: owner isn't here") return end
+        hold(0.4)
+        pcall(function() MainEvent:FireServer("Grabbing", false) end)
+        hold(0.2)
+        release()
+        done("brought " .. p.Name)
+    end
 end
 
 --------------------------------------------------------------------
@@ -1451,30 +1643,37 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, unm, view, unview, tp, fix, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fk, knock, bring, unm, view, unview, tp, fix, tie, tietest")
         return
     end
     local words = line:split(" ")
     local arg = words[2]
 
     if cmd == "summon" then
-        MELEE.Queue, MELEE.Target = {}, nil
+        MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "light"
         setView(nil)
         Mode = "follow"
         Report("summon")
-    elseif cmd == "m" then
+    elseif cmd == "m" or cmd == "fk" then
         local list, names = {}, {}
         for i = 2, #words do
             local p = gplr(words[i])
             if p and not table.find(list, p) then list[#list + 1] = p; names[#names + 1] = p.Name end
         end
-        if #list == 0 then Report("m: no player matches '" .. tostring(arg) .. "'") return end
+        if #list == 0 then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = list, list[1], nil
+        MELEE.Kind = cmd == "fk" and "fast" or "light"
         View = list[1]
         Mode = "melee"
-        Report("m -> " .. table.concat(names, ", "))
+        Report((cmd == "fk" and "fast kill -> " or "m -> ") .. table.concat(names, ", "))
+    elseif cmd == "knock" or cmd == "bring" then
+        local p = gplr(arg)
+        if not p then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
+        if cmd == "bring" and not getOwner() then Report("bring: owner isn't here") return end
+        Report(cmd .. " -> " .. p.Name)
+        MELEE.Act(p, cmd == "bring")
     elseif cmd == "unm" then
-        MELEE.Queue, MELEE.Target, MELEE.Stomp = {}, nil, nil
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "light"
         setView(nil)
         Mode = "void"
         Report("unm - back to the void")
@@ -1533,7 +1732,7 @@ local function dispatch(raw)
         Report("tie " .. (TIE.Off and "OFF (CFrame only)" or (TIE.Route == "part" and "ON (part: raw PhysicsRepRootPart every frame)") or (TIE.Route == "ref" and ("ON (ref: RootRef every frame, " .. (TIE.Fresh and "fresh" or "cached") .. " handle" .. (TIE.Script and ", script" or "") .. ")")) or ("ON (rootref, route " .. TIE.Route .. ", "
             .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. (TIE.Script and ", script" or ", noscript") .. ")")))
     elseif cmd == "fix" then
-        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying = {}, nil, nil, false
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying, MELEE.Kind = {}, nil, nil, false, "light"
         Busy, BusyBy = false, nil
         setView(nil)
         Mode = "void"
