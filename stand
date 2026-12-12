@@ -492,8 +492,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-07j"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-12b"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -664,7 +664,31 @@ float.Parent = workspace
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
     AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0,
-    Route = "hidden", Kicked = nil, Rate = nil }
+    Route = "ref", Kicked = nil, Rate = nil, Script = false, Fresh = false }
+-- 12-12b ROUTE "ref" (DEFAULT). User 12-12: "use how they apply the tie but use our new tie method". Our property
+-- (PhysicsRepRootRef via the attribute-laundered handle), but run with skido / moonstand's flow:
+--   * write EVERY call to tie() = every frame while glued (theirs: every Heartbeat). No once-per-target, no timer,
+--     no readback, no rate knob
+--   * the SAME handle object every frame (one per part, made once in that part's own key) = their raw part.
+--     "tie fresh" = re-launder every write instead (Revenant style) for the A/B; "tie cached" = back
+--   * no setscriptable (they never call it; "tie script" brings it back)
+--   * no humanoid lock (they never touch PlatformStand / states)
+--   * untie: they write nil, which RootRef rejects -> ONE write of our Head handle, only if tied. Never every
+--     frame while untied (self-write spam freezes us / kicked the phone, MOVEMENTS rules 3 + 7)
+-- 12-12a ROUTE "part" (DEFAULT). User 12-12: two other scripts tie on the same phone with no kick. All of them
+-- (skido bot, moonstand, Cysense / Olajuwan, AimPulse Bots) do the same thing: sethiddenproperty(ourRoot,
+-- "PhysicsRepRootPart", <raw target part>) EVERY frame while glued, nil when not. No attribute-laundered handle,
+-- no setscriptable, no PhysicsRepRootRef. Ours was the only one writing RootRef with a laundered InstanceRef
+-- (+ setscriptable) - and every run where that landed kicked. So the stand now ties exactly like them.
+-- NOTE: on PC (11-06) the old property measured inert post-rollout (GUI/docs/MOVEMENTS.md rule 5) - Revenant keeps
+-- RootRef. Whether it really holds the stand on the target server-side on the phone = check the owner screen.
+-- "tie hidden" / "tie engine" / "tie raw" = the old RootRef routes for A/B.
+-- TIE.Script (12-11a): setscriptable(root, "PhysicsRepRootRef") before the write. sethiddenproperty doesn't need it.
+-- Suspect for the phone kick: every run where a RootRef write LANDED kicked ("problem sending data") and the
+-- engine route (setscriptable + plain assignment) kicked before the owner ever saw a tie. A scriptable flag can
+-- make the client try to send the property change itself, and an InstanceRef can't be sent that way. Default
+-- OFF on the stand; "tie script" / "tietest ... script" turns it back on for the A/B. setscriptable is global
+-- for the whole session, so test noscript on a FRESH join (a run with "script" earlier in the session taints it).
 -- TIE.Rate (12-07j, test knob): nil = ONE write per target (12-07h). A number = re-write a FRESHLY laundered
 -- handle that many times a second while tied (Revenant writes one every call; that held on PC but kicked the
 -- phone at every frame; one write doesn't hold). Set with "tietest ... <rate>" or "tie <rate>" / "tie once".
@@ -673,7 +697,7 @@ local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, Locke
 --   hidden = sethiddenproperty with the attribute-laundered handle (default, the PC-verified write)
 --   raw    = sethiddenproperty with the RAW part (the executor builds the ref)
 --   engine = setscriptable + a plain assignment of the raw part (the engine's own setter builds the ref)
-local TIE_ROUTES = { hidden = true, raw = true, engine = true }
+local TIE_ROUTES = { ref = true, part = true, hidden = true, raw = true, engine = true }
 local tie, untie
 do
     local RETRY_FAILED, CHECK_AFTER = 1, 0.5
@@ -725,8 +749,15 @@ do
     end
     local function writeRef(myRoot, part, fresh)
         if not (myRoot and part) then return false end
+        if TIE.Route == "part" then   -- skido / moonstand: raw part, old property, nothing else
+            if not sethiddenproperty then return false end
+            TIE.Writes = TIE.Writes + 1
+            local ok = (pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", part))
+            if ok then TIE.OkWrites = TIE.OkWrites + 1 end
+            return ok
+        end
         if TIE.Route ~= "engine" and not sethiddenproperty then return false end
-        if TIE.ScriptRoot ~= myRoot then
+        if (TIE.Script or TIE.Route == "engine") and TIE.ScriptRoot ~= myRoot then   -- engine can't write without it
             TIE.ScriptRoot = myRoot
             pcall(function() setscriptable(myRoot, "PhysicsRepRootRef", true) end)
         end
@@ -737,7 +768,7 @@ do
         elseif TIE.Route == "engine" then
             ok = (pcall(function() myRoot.PhysicsRepRootRef = part end))
         else
-            local h = fresh and freshHandle(part) or handle(part)
+            local h = (fresh or (TIE.Route == "ref" and TIE.Fresh)) and freshHandle(part) or handle(part)
             ok = h ~= nil and (pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", h))
         end
         if ok then TIE.OkWrites = TIE.OkWrites + 1 end
@@ -758,6 +789,10 @@ do
         if not TIE.Tied then return end
         TIE.Tied, TIE.TiedTo, TIE.TieRoot = false, nil, nil
         if not myRoot then return end
+        if TIE.Route == "part" then   -- skido's untie: nil into the old property, once
+            if sethiddenproperty then pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", nil) end
+            return
+        end
         writeRef(myRoot, selfPart(myRoot))   -- ONE write, never repeated (self-ref spam freezes us)
     end
     function tie(myRoot, part)
@@ -768,8 +803,25 @@ do
         local same = TIE.Tied and TIE.TiedTo == part and TIE.TieRoot == myRoot
         local attemptNew = TIE.AttemptTo ~= part or TIE.AttemptRoot ~= myRoot
         local written = false
-        -- the ONLY writes: a new target, or a retry of a write the executor rejected (1s apart)
-        if attemptNew or (not same and now - TIE.AttemptAt >= RETRY_FAILED) then
+        local skidoFlow = TIE.Route == "part" or TIE.Route == "ref"
+        if skidoFlow then
+            -- every call, like skido / moonstand (their loop writes it every Heartbeat while glued)
+            TIE.AttemptTo, TIE.AttemptRoot, TIE.AttemptAt = part, myRoot, now
+            if writeRef(myRoot, part) then
+                written = true
+                TIE.Tied, TIE.TiedTo, TIE.TieRoot = true, part, myRoot
+                if not same then
+                    if TIE.Watch then TIE.Watch:Disconnect() end
+                    TIE.Watch = part.AncestryChanged:Connect(function()
+                        if TIE.TiedTo == part and not part:IsDescendantOf(workspace) then untie(TIE.TieRoot) end
+                    end)
+                end
+            elseif os.clock() - (TIE.FailNote or 0) > 5 then
+                TIE.FailNote = os.clock()
+                Report(sethiddenproperty and ("tie write FAILED (" .. TIE.Route .. " rejected) - CFrame only") or "tie write FAILED: executor has no sethiddenproperty")
+            end
+        -- RootRef routes: the ONLY writes: a new target, or a retry of a write the executor rejected (1s apart)
+        elseif attemptNew or (not same and now - TIE.AttemptAt >= RETRY_FAILED) then
             TIE.AttemptTo, TIE.AttemptRoot, TIE.AttemptAt = part, myRoot, now
             if writeRef(myRoot, part) then
                 written = true
@@ -801,7 +853,7 @@ do
                 end
             end
         end
-        local hum = myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")
+        local hum = (not skidoFlow) and myRoot.Parent and myRoot.Parent:FindFirstChildOfClass("Humanoid")   -- skido: no lock
         if hum then
             if TIE.LockedHum ~= hum then
                 pcall(function()
@@ -1200,7 +1252,7 @@ pcall(function()
         TIE.Kicked = msg
         if writefile then
             pcall(writefile, "stand_crumb.txt", os.date("%H:%M:%S") .. " KICKED during [" .. step .. "] tie writes "
-                .. TIE.OkWrites .. "/" .. TIE.Writes .. " route " .. TIE.Route .. " rate " .. tostring(TIE.Rate or "once") .. " tied " .. tostring(TIE.Tied)
+                .. TIE.OkWrites .. "/" .. TIE.Writes .. " route " .. TIE.Route .. " rate " .. tostring(TIE.Rate or "once") .. " script " .. tostring(TIE.Script) .. " fresh " .. tostring(TIE.Fresh) .. " tied " .. tostring(TIE.Tied)
                 .. " msg: " .. msg)
         end
     end)
@@ -1238,18 +1290,19 @@ do
     end
     local function readback(r)
         if not gethiddenproperty then return "no gethiddenproperty" end
-        local ok, v = pcall(gethiddenproperty, r, "PhysicsRepRootRef")
+        local ok, v = pcall(gethiddenproperty, r, TIE.Route == "part" and "PhysicsRepRootPart" or "PhysicsRepRootRef")
         if not ok then return "read error" end
         if v == nil or tostring(v) == "nil" then return "EMPTY" end
         local okn, n = pcall(function() return v:GetFullName() end)
         return okn and n or tostring(v)
     end
-    function TieTest(plr, startPhase, route, rate)
+    function TieTest(plr, startPhase, route, rate, script)
         local gen = CmdGen
-        local wasOff, wasRoute, wasRate = TIE.Off, TIE.Route, TIE.Rate
+        local wasOff, wasRoute, wasRate, wasScript = TIE.Off, TIE.Route, TIE.Rate, TIE.Script
         TIE.Off = false
         if route then TIE.Route = route end
         if rate then TIE.Rate = rate end
+        if script ~= nil then TIE.Script = script end
         Mode = "test"
         local results = {}
         local function alive() return gen == CmdGen and plr.Parent ~= nil and not TIE.Kicked end
@@ -1266,7 +1319,7 @@ do
         for phase = math.clamp(startPhase or 1, 1, 4), 4 do
             if not alive() then break end
             local name = NAMES[phase]
-            local how = TIE.Route .. " " .. (TIE.Rate and (TIE.Rate .. "/s") or "once")
+            local how = TIE.Route .. " " .. (TIE.Route == "ref" and (TIE.Fresh and "fresh" or "cached") or (TIE.Rate and (TIE.Rate .. "/s") or "once")) .. (TIE.Script and " script" or " noscript")
             Crumb("tietest " .. phase .. " " .. name .. " (" .. how .. ")")
             Report("tietest " .. phase .. "/4: " .. name .. " (" .. how .. ")")
             TIE.Writes, TIE.OkWrites, TIE.RbFail = 0, 0, 0
@@ -1305,11 +1358,11 @@ do
             end
             local r = getRoot(STAND)
             if phase ~= 4 and r then rb = readback(r) end
-            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. " rb " .. rb .. " [" .. TIE.Route .. " " .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. "]"
+            results[#results + 1] = phase .. " " .. name .. ": writes " .. (TIE.OkWrites or 0) .. "/" .. (TIE.Writes or 0) .. " rbfail " .. TIE.RbFail .. " rb " .. rb .. " [" .. TIE.Route .. " " .. (TIE.Route == "ref" and (TIE.Fresh and "fresh" or "cached") or (TIE.Rate and (TIE.Rate .. "/s") or "once")) .. (TIE.Script and " script" or " noscript") .. "]"
             if r then untie(r) end
             fence("after " .. phase)
         end
-        TIE.Off, TIE.Route, TIE.Rate = wasOff, wasRoute, wasRate
+        TIE.Off, TIE.Route, TIE.Rate, TIE.Script = wasOff, wasRoute, wasRate, wasScript
         if gen == CmdGen then
             Mode = "void"
             Crumb("idle")
@@ -1440,22 +1493,28 @@ local function dispatch(raw)
         Report("tp -> " .. place)
         BikeTP(pos, place)
     elseif cmd == "tietest" then
-        -- tietest [name] [phase] [hidden|raw|engine] [rate], any order; 1st number = phase, 2nd = writes/s
-        local name, phase, route, rate
+        -- tietest [name] [phase] [ref|part|hidden|raw|engine] [rate] [fresh|cached] [script|noscript], any order; 1st number = phase,
+        -- 2nd = writes/s
+        local name, phase, route, rate, script
         for i = 2, #words do
             local w = words[i]
             if w == "" then -- double space
             elseif tonumber(w) then
                 if phase then rate = math.clamp(tonumber(w), 1, 60) else phase = tonumber(w) end
             elseif TIE_ROUTES[w:lower()] then route = w:lower()
+            elseif w:lower() == "fresh" then TIE.Fresh = true
+            elseif w:lower() == "cached" then TIE.Fresh = false
+            elseif w:lower() == "script" then script = true
+            elseif w:lower() == "noscript" then script = false
             else name = w end
         end
         local p = name and gplr(name) or getOwner()
         if not p then Report("tietest: no player matches '" .. tostring(name) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = {}, nil, nil
         Report("tietest on " .. p.Name .. " from phase " .. (phase or 1) .. " route " .. (route or TIE.Route)
-            .. " " .. ((rate or TIE.Rate) and ((rate or TIE.Rate) .. "/s") or "once"))
-        TieTest(p, phase, route, rate)
+            .. " " .. ((rate or TIE.Rate) and ((rate or TIE.Rate) .. "/s") or "once")
+            .. (((script == nil) and TIE.Script or script) and " script" or " noscript"))
+        TieTest(p, phase, route, rate, script)
     elseif cmd == "tie" then
         if arg and TIE_ROUTES[arg:lower()] then
             untie(getRoot(STAND))
@@ -1464,10 +1523,15 @@ local function dispatch(raw)
             TIE.Rate = math.clamp(tonumber(arg), 1, 60)
         elseif arg and arg:lower() == "once" then
             TIE.Rate = nil
+        elseif arg and (arg:lower() == "fresh" or arg:lower() == "cached") then
+            TIE.Fresh = arg:lower() == "fresh"
+        elseif arg and (arg:lower() == "script" or arg:lower() == "noscript") then
+            untie(getRoot(STAND))
+            TIE.Script = arg:lower() == "script"
         elseif arg then TIE.Off = arg:lower() == "off" else TIE.Off = not TIE.Off end
         if TIE.Off then untie(getRoot(STAND)) end
-        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or ("ON (rootref, route " .. TIE.Route .. ", "
-            .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. ")")))
+        Report("tie " .. (TIE.Off and "OFF (CFrame only)" or (TIE.Route == "part" and "ON (part: raw PhysicsRepRootPart every frame)") or (TIE.Route == "ref" and ("ON (ref: RootRef every frame, " .. (TIE.Fresh and "fresh" or "cached") .. " handle" .. (TIE.Script and ", script" or "") .. ")")) or ("ON (rootref, route " .. TIE.Route .. ", "
+            .. (TIE.Rate and (TIE.Rate .. "/s") or "once") .. (TIE.Script and ", script" or ", noscript") .. ")")))
     elseif cmd == "fix" then
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying = {}, nil, nil, false
         Busy, BusyBy = false, nil
