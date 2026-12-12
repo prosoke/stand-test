@@ -10,12 +10,13 @@ getgenv().Settings = {
 -- arg: "player" | "players" | "place" | nil   (drives the bar's autocomplete)
 local COMMANDS = {
     { name="summon",               desc="follow you on your right (CFrame, no fly)" },
-    { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Headbop Edit, 3 Take the L; held through every command (paused during fm / flame kills), only emote stop ends it" },
+    { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Sworn Protector of Kunlun, 3 Take the L; held through every command (paused during fm / flame kills), only emote stop ends it" },
     { name="m",      arg="players", desc="kill the target(s) with the current mode (default Melee Kill) every life until unm" },
     { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
     { name="knock",  arg="player",  desc="hit them with the current mode until knocked (no stomp), then back to the void" },
     { name="bring",  arg="player",  desc="knock, grab and carry them to you, drop" },
     { name="mode",   arg="toggle",  desc="mode melee|knife|fast|flame|gun - the strike m / knock / bring use (default melee)" },
+    { name="sentry", arg="toggle",  desc="sentry on|off - kill anyone who damages you, once per hit, with the current mode (unsentry = off)" },
     { name="unm",                  desc="stop m / fm / knock / bring, back to the void" },
     { name="view",   arg="player", desc="spectate a target" },
     { name="unview",               desc="stop spectating" },
@@ -444,6 +445,82 @@ local function RunStandController()
 end
 
 --==================================================================
+-- TOASTS (12-12t, user: "simple black and white notifications, light - the stand must stay lightweight"; replaces
+-- Roblox's SetCore SendNotification everywhere). One ScreenGui made once, top-right, at most 4 toasts: a black
+-- rounded label with white text, a thin white outline, fades out after `dur` s (one tween), the same text again
+-- just re-times the newest toast instead of stacking. No loops, no per-frame work.
+--==================================================================
+do
+    local gui, holder
+    local function setup()
+        if holder and holder.Parent then return true end
+        local ok = pcall(function()
+            gui = Instance.new("ScreenGui")
+            gui.Name, gui.ResetOnSpawn, gui.DisplayOrder, gui.IgnoreGuiInset = "StandToasts", false, 999, true
+            holder = Instance.new("Frame")
+            holder.BackgroundTransparency, holder.Size = 1, UDim2.fromOffset(280, 400)
+            holder.AnchorPoint, holder.Position = Vector2.new(1, 0), UDim2.new(1, -12, 0, 12)
+            holder.Parent = gui
+            local list = Instance.new("UIListLayout")
+            list.Padding, list.HorizontalAlignment = UDim.new(0, 6), Enum.HorizontalAlignment.Right
+            list.SortOrder = Enum.SortOrder.LayoutOrder
+            list.Parent = holder
+            gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        end)
+        if not ok or not gui.Parent then
+            pcall(function() gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 5) end)
+        end
+        return holder ~= nil and holder.Parent ~= nil
+    end
+    local n, last, lastText = 0, nil, nil
+    local function fade(lbl, at)
+        local g = (lbl:GetAttribute("G") or 0) + 1   -- a re-time bumps G: only the newest delay may fade it
+        lbl:SetAttribute("G", g)
+        task.delay(at, function()
+            if not lbl.Parent or lbl:GetAttribute("G") ~= g then return end
+            pcall(function()
+                local tw = game:GetService("TweenService"):Create(lbl, TweenInfo.new(0.25),
+                    { TextTransparency = 1, BackgroundTransparency = 1 })
+                tw:Play()
+                tw.Completed:Wait()
+            end)
+            lbl:Destroy()
+        end)
+    end
+    getgenv().StandToast = function(msg, dur)
+        msg, dur = tostring(msg), dur or 3
+        if not setup() then return end
+        if last and last.Parent and lastText == msg then   -- same text: just re-time it
+            fade(last, dur)
+            return
+        end
+        n = n + 1
+        local lbl = Instance.new("TextLabel")
+        lbl.Size, lbl.AutomaticSize = UDim2.fromOffset(280, 0), Enum.AutomaticSize.Y
+        lbl.BackgroundColor3, lbl.BackgroundTransparency, lbl.BorderSizePixel = Color3.new(0, 0, 0), 0.15, 0
+        lbl.TextColor3, lbl.Font, lbl.TextSize = Color3.new(1, 1, 1), Enum.Font.GothamMedium, 14
+        lbl.TextWrapped, lbl.TextXAlignment, lbl.LayoutOrder = true, Enum.TextXAlignment.Left, -n
+        lbl.Text = msg
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+        pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 7), UDim.new(0, 7)
+        pad.Parent = lbl
+        local corner = Instance.new("UICorner") corner.CornerRadius = UDim.new(0, 6) corner.Parent = lbl
+        local stroke = Instance.new("UIStroke")
+        stroke.Color, stroke.Transparency, stroke.Thickness = Color3.new(1, 1, 1), 0.75, 1
+        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        stroke.Parent = lbl
+        lbl.Parent = holder
+        last, lastText = lbl, msg
+        local kids = {}
+        for _, c in ipairs(holder:GetChildren()) do if c:IsA("TextLabel") then kids[#kids + 1] = c end end
+        table.sort(kids, function(a, b) return a.LayoutOrder > b.LayoutOrder end)   -- oldest first
+        for i = 1, #kids - 4 do kids[i]:Destroy() end
+        fade(lbl, dur)
+    end
+end
+
+--==================================================================
 -- 4. ACCOUNT CHECK (skido: the owner gets the panel, every other account is the stand)
 --==================================================================
 do
@@ -454,7 +531,7 @@ do
     local function note(msg)
         warn("[Stand] " .. msg)
         if writefile then pcall(function() writefile("stand_status.txt", os.clock() .. "\n" .. msg) end) end
-        pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = msg, Duration = 10 }) end)
+        getgenv().StandToast(msg, 10)
     end
     if not me or ownerName == "" then note("set getgenv().Owner to your main account's username"); return end
     if me.Name:lower() == ownerName then
@@ -485,7 +562,7 @@ end
 -- 5. STAND (everything below runs only on the stand account)
 --==================================================================
 if getgenv().StandLoaded then
-    pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = "already running", Duration = 5 }) end)
+    getgenv().StandToast("already running", 5)
     return
 end
 getgenv().StandLoaded = true
@@ -528,7 +605,7 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     return VOID.Spot
 end
 local SLOT = CFrame.new(3.5, 0, 6)   -- summon (12-12p): CFrame 3.5 to the owner's RIGHT + 6 BEHIND, same height
-local BUILD = "12-12q"
+local BUILD = "12-12u"
 warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
@@ -581,7 +658,7 @@ end
 local function Report(msg)
     msg = tostring(msg)
     if writefile then pcall(function() writefile("stand_status.txt", os.clock() .. "\n" .. msg) end) end
-    pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = msg, Duration = 3 }) end)
+    getgenv().StandToast(msg, 3)
 end
 
 -- player by name: starts-with (Name or DisplayName) first, then contains. Never the stand.
@@ -1065,7 +1142,7 @@ end
 --------------------------------------------------------------------
 Anim.Emotes = {
     { Name = "Pumpkin King", Id = "105381637724646" },
-    { Name = "Headbop Edit", Id = "103521765266622" },
+    { Name = "Sworn Protector of Kunlun", Id = "125994121392222" },
     { Name = "Take the L",   Id = "122624487269599" },
 }
 Anim.AE = { N = nil, Anim = nil, Resolving = false, Track = nil, Hum = nil, Gen = 0 }
@@ -1163,7 +1240,7 @@ local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot =
     Style = "melee",                 -- the strike of the RUN in progress: melee | knife | fast | flame | gun
     FlameAim = nil }                 -- flame mode: the torso the mouse / gun aim hooks point at
 local MODES = { melee = "Melee Kill (fists)", knife = "Knife Light", fast = "Fast Kill (knife charge)",
-    flame = "Flame Kill", gun = "Gun Kill" }
+    flame = "Flame Kill", gun = "Gun Kill" }   -- knife = Revenant Knife Light (12-12s: 3.5 back, 45 deg back tilt)
 local stepMelee
 do
     local STANDOFF = 1.5   -- void hold: 1.5 studs behind their last real spot (+ tietest)
@@ -1355,8 +1432,11 @@ do
         end
         if tRoot then
             if tRoot.Parent and SanePart(tRoot) then
-                local pf = MELEE.PinFlame
-                if pf and MELEE.FlameCFn and pf.Torso.Parent then   -- flame: nozzle over their torso, re-aimed
+                local pf, pk = MELEE.PinFlame, MELEE.PinKnife
+                if pk and MELEE.KnifeCFn then   -- knife mode: Revenant tilted back attach + a tap on this pass too
+                    r.CFrame = MELEE.KnifeCFn(tRoot)
+                    if typeof(pk) == "Instance" and pk.Parent == STAND.Character and phase ~= "last" then MELEE.KnifeTap(pk) end
+                elseif pf and MELEE.FlameCFn and pf.Torso.Parent then   -- flame: nozzle over their torso, re-aimed
                     r.CFrame = MELEE.FlameCFn(r, pf.Torso.Position, pf.Noz)
                 elseif MELEE.PinOff then   -- melee: their (anti-desync) body + this frame's standoff offset
                     local live = tRoot.Position
@@ -1441,19 +1521,40 @@ do
     end
 
     -- KNIFE LIGHT (the pre-12-12h m strike): glued 1.5 on their back, knife tapped (press + release) 10x/s
+    -- 12-12s REVENANT KNIFE ATTACH (user: "tilt like Revenant for knife mode"), KnifeKill.AttachCF 1:1: 3.5 studs
+    -- straight behind their UPPER TORSO, 1 stud below torso height, looking at the (equally lowered) torso with
+    -- world-up, then leaning BACK 45 degrees about our own right axis (the knife still faces them). Built from the
+    -- LIVE torso on every write (Heartbeat + the RenderStepped / Stepped / Last re-pins). Taps like Revenant Knife
+    -- Light: Activate + Deactivate on every pass (Heartbeat, Stepped, RenderStepped = LightTaps 3) - tool calls send
+    -- nothing until the knife's own cooldown lets a swing out, so the swing lands the instant it's ready.
+    local KN = { Dist = 3.5, Tilt = 45, Down = 1 }
+    local function knifeCF(tRoot)
+        local c = tRoot.Parent
+        local torso = (c and (c:FindFirstChild("UpperTorso") or c:FindFirstChild("LowerTorso") or c:FindFirstChild("Torso"))) or tRoot
+        local down = Vector3.new(0, KN.Down, 0)
+        local pos = (torso.CFrame * CFrame.new(0, 0, KN.Dist)).Position - down
+        local aim = torso.Position - down
+        if (aim - pos).Magnitude < 0.05 then aim = pos + torso.CFrame.LookVector end
+        return CFrame.lookAt(pos, aim) * CFrame.Angles(math.rad(KN.Tilt), 0, 0)   -- + = lean back
+    end
+    MELEE.KnifeCFn = knifeCF
+    local function knifeTap(knife)
+        pcall(function() knife:Activate() end)
+        pcall(function() knife:Deactivate() end)
+    end
+    MELEE.KnifeTap = knifeTap
     function knifeStep(r, hum, char, knife, t, tRoot, voidHold, now)
         toolsAway(char, knife)
         if knife.Parent ~= char then
             if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
             if not (voidHold or (TIE.Tied and TIE.TiedTo == tRoot)) then hide(r) return end
-            glue(r, t, tRoot, voidHold, now)
-            return
         end
-        glue(r, t, tRoot, voidHold, now)
-        if CanSend("tool", 0.1) then
-            pcall(function() knife:Activate() end)
-            pcall(function() knife:Deactivate() end)
-        end
+        if voidHold then glue(r, t, tRoot, voidHold, now) return end   -- void target: hold their last real spot
+        tie(r, tRoot)
+        r.CFrame = knifeCF(tRoot)
+        still(r)
+        MELEE.PinRoot, MELEE.PinKnife = tRoot, knife.Parent == char and knife or true
+        if knife.Parent == char then knifeTap(knife) end
     end
 
     -- FLAME KILL (Revenant FlameKill): tied, 13 studs over their torso, the NOZZLE centred and pointing straight
@@ -1688,6 +1789,14 @@ do
             return
         end
         local ammo = tonumber(gun.Ammo.Value) or 0
+        -- 12-12r SHOT PACING (user: "AUG hit speed feels slow"). (1) the server TAKING a shot (Ammo drops) is read
+        -- EVERY frame now - it was only read on a frame that also passed range + LOS, so a blocked frame saw the drop
+        -- late and the next shot waited from that late frame. (2) the wait after a taken shot = cooldown - ping
+        -- - 0.04 (was - 0.01): the phone's ping reading jitters, and a wait that ends late costs a whole shot, while
+        -- one that ends early only costs a refused send (re-sent next frame).
+        local lastA = GN.LastAmmo[gun]
+        if lastA and ammo < lastA then GN.WaitAt[gun] = now + math.max(0, shotGap(gun) - 0.04 - ping()) end
+        GN.LastAmmo[gun] = ammo
         if ammo <= 0 then   -- empty: void, reload (ping-scaled wait), buy ammo if there's no reserve
             GN.Placed = nil hide(r)
             local res = reserveOf(gun.Name)
@@ -1716,9 +1825,6 @@ do
             if rng and dist > rng * 0.95 then GN.OffUntil = 0
             elseif not clear(origin, hitPos, tc) then GN.OffUntil = 0
             else
-                local last = GN.LastAmmo[gun]
-                if last and ammo < last then GN.WaitAt[gun] = now + math.max(0, shotGap(gun) - 0.01 - ping()) end
-                GN.LastAmmo[gun] = ammo
                 if now >= (GN.WaitAt[gun] or 0) then
                     local h = gun:FindFirstChild("Handle")
                     pcall(function() MainEvent:FireServer("ShootGun", h, origin, hitPos, head, Vector3.zero) end)
@@ -1741,7 +1847,7 @@ do
     end
 
     function stepMelee(r, hum, char)
-        MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinOff, MELEE.PinFlame = nil, nil, nil, nil, nil
+        MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinOff, MELEE.PinFlame, MELEE.PinKnife = nil, nil, nil, nil, nil, nil
         if MELEE.FlameAim then MELEE.FlameAim = nil end   -- flameStep re-sets it on a frame it actually burns
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
@@ -2210,6 +2316,77 @@ end)
 RS.Heartbeat:Connect(function() Anim.EmoteForce() end)
 
 --------------------------------------------------------------------
+-- 12-12u SENTRY (skido "sentry1", user: ".sentry"): while on, the stand guards the owner. The owner's Humanoid
+-- losing health + BodyEffects.LastDamager naming another player (ObjectValue Player / character, or a name
+-- string) = that player is killed ONCE with the current .mode strike (skido flamed them; same m flow: void while
+-- shielded, Weld Stomp v5 on the knock), viewed meanwhile. Their death (or leaving) = back to what the stand was
+-- doing (summon / void), still on guard. Skido re-triggered on the same name forever (LastDamager stays set after
+-- the kill); here only NEW damage triggers. A user m / fm / knock / bring is never hijacked; issuing one during
+-- a sentry kill takes over. Polled on Heartbeat with nothing but a few FindFirstChild reads.
+--------------------------------------------------------------------
+MELEE.Sentry = { On = false, Target = nil, Prev = "void", OwnerHum = nil, LastHP = nil }
+do
+    local SN = MELEE.Sentry
+    local function damagerOf(ownerChar)
+        local be = ownerChar:FindFirstChild("BodyEffects")
+        local ld = be and be:FindFirstChild("LastDamager")
+        local v = ld and ld.Value
+        local p
+        if typeof(v) == "Instance" then
+            if v:IsA("Player") then p = v elseif v:IsA("Model") then p = Players:GetPlayerFromCharacter(v) end
+        elseif type(v) == "string" and v ~= "" then
+            p = Players:FindFirstChild(v)
+        end
+        return p
+    end
+    local function finish(why)
+        SN.Target = nil
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
+        setView(nil)
+        Mode = SN.Prev == "follow" and "follow" or "void"
+        if why then Report(why) end
+    end
+    function SN.Stop() SN.Target = nil end
+    RS.Heartbeat:Connect(function()
+        if not SN.On then SN.OwnerHum, SN.LastHP = nil, nil return end
+        local t = SN.Target
+        if t then
+            local q = MELEE.Queue
+            if Mode ~= "melee" or (MELEE.Target ~= t and not table.find(q, t)) then SN.Target = nil   -- the user took over
+            elseif not t.Parent then finish("sentry: " .. t.Name .. " left - back on guard")
+            else
+                local c = t.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                if not (c and h) or h.Health <= 0 or flag(c, "SDeath") or flag(c, "Dead") then
+                    finish("sentry: " .. t.Name .. " killed - back on guard")
+                end
+            end
+        end
+        local owner = getOwner()
+        local oc = owner and owner.Character
+        local oh = oc and oc:FindFirstChildOfClass("Humanoid")
+        if not oh then SN.OwnerHum, SN.LastHP = nil, nil return end
+        if SN.OwnerHum ~= oh then SN.OwnerHum, SN.LastHP = oh, oh.Health return end   -- respawn: new baseline
+        local hp = oh.Health
+        local hit = SN.LastHP and hp < SN.LastHP - 0.01
+        SN.LastHP = hp
+        if not hit or SN.Target or Busy or (Mode == "melee") then return end   -- busy killing / a user kill runs
+        local p = damagerOf(oc)
+        if not (p and p ~= STAND and p ~= owner and p.Parent) then return end
+        local pc = p.Character
+        local ph = pc and pc:FindFirstChildOfClass("Humanoid")
+        if not (ph and ph.Health > 0) then return end
+        SN.Prev = Mode
+        SN.Target = p
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = { p }, p, nil, "kill"
+        MELEE.Style = MELEE.Mode
+        View = p
+        Mode = "melee"
+        Report("sentry: " .. p.Name .. " hit you - " .. MELEE.Style .. " kill")
+    end)
+end
+
+--------------------------------------------------------------------
 -- 12-12j POWER (user: "enable the full power from Revenant's flagships"; the phone kick was setscriptable + a new
 -- handle every write). While m / fm / knock / bring runs: Revenant setFastReplication = S2PhysicsSenderRate 60
 -- (Gun Kill: 240, its physics_sender_rate) + fps uncapped; restored (15 + the FPSCAP setting) when the stand goes
@@ -2281,7 +2458,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, power, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, sentry, power, tie, tietest")
         return
     end
     local words = line:split(" ")
@@ -2334,7 +2511,19 @@ local function dispatch(raw)
         if cmd == "bring" and not getOwner() then Report("bring: owner isn't here") return end
         Report(cmd .. " -> " .. p.Name)
         MELEE.Act(p, cmd == "bring")
+    elseif cmd == "sentry" or cmd == "unsentry" then
+        local a = arg and arg:lower()
+        local on = cmd == "sentry" and a ~= "off"
+        MELEE.Sentry.On = on
+        if not on and MELEE.Sentry.Target then   -- stop a sentry kill in progress too
+            MELEE.Sentry.Stop()
+            MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
+            setView(nil)
+            Mode = MELEE.Sentry.Prev == "follow" and "follow" or "void"
+        end
+        Report(on and ("sentry ON - anyone who damages you gets a " .. MELEE.Mode .. " kill (once each hit)") or "sentry off")
     elseif cmd == "unm" then
+        MELEE.Sentry.Stop()
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
         setView(nil)
         Mode = "void"
@@ -2404,6 +2593,8 @@ local function dispatch(raw)
         Report("void: " .. VOID.Mode .. ((VOID.Mode == "far" and " (Revenant default Far Void, 1e29)")
             or (VOID.Mode == "deep" and " (Revenant Deep Void, 8-10M out, re-rolled each entry)") or " (finite 150k, 100k, 150k)"))
     elseif cmd == "fix" then
+        MELEE.Sentry.On = false   -- fix resets everything: guard off too
+        MELEE.Sentry.Stop()
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying, MELEE.Kind = {}, nil, nil, false, "kill"
         Busy, BusyBy = false, nil
         setView(nil)
@@ -2483,7 +2674,7 @@ else
     Report("online (" .. STAND.Name .. ") build " .. BUILD .. " - in the void, type summon")
 end
 
-pcall(function() game.StarterGui:SetCore("SendNotification", { Title = "Stand", Text = "build " .. BUILD .. " loaded", Duration = 8 }) end)
+getgenv().StandToast("build " .. BUILD .. " loaded", 8)
 if STAND.Character then
     local r = getRoot(STAND)
     if r then r.CFrame = VOID.CF() end
