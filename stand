@@ -10,11 +10,12 @@ getgenv().Settings = {
 -- arg: "player" | "players" | "place" | nil   (drives the bar's autocomplete)
 local COMMANDS = {
     { name="summon",               desc="float behind you" },
-    { name="m",      arg="players", desc="Melee Kill (fists) the target(s) every life until unm" },
+    { name="m",      arg="players", desc="kill the target(s) with the current mode (default Melee Kill) every life until unm" },
     { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
-    { name="knock",  arg="player",  desc="Melee Kill them until knocked (no stomp), then back to the void" },
+    { name="knock",  arg="player",  desc="hit them with the current mode until knocked (no stomp), then back to the void" },
     { name="bring",  arg="player",  desc="knock, grab and carry them to you, drop" },
-    { name="unm",                  desc="stop the knife / fm / knock / bring, back to the void" },
+    { name="mode",   arg="toggle",  desc="mode melee|knife|fast|flame|gun - the strike m / knock / bring use (default melee)" },
+    { name="unm",                  desc="stop m / fm / knock / bring, back to the void" },
     { name="view",   arg="player", desc="spectate a target" },
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
@@ -525,8 +526,8 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     return VOID.Spot
 end
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-12h"
-warn("[Stand] build " .. BUILD .. " / m + knock + bring: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
+local BUILD = "12-12i"
+warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -1033,8 +1034,12 @@ end
 --------------------------------------------------------------------
 local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil, PinCF = nil, PinHum = nil,
     Last = { Char = nil, CF = nil }, VoidChar = nil, VoidAt = 0, VoidNote = 0,
-    Kind = "melee", PinOff = nil }   -- "melee" = m (Revenant Melee Kill, fists), "fast" = fm (Fast Kill),
-                                     -- "knock" = knock / bring (melee strike, no stomp)
+    Kind = "kill", PinOff = nil,     -- "kill" = m / fm (stomp the knock), "knock" = knock / bring (no stomp)
+    Mode = "melee",                  -- 12-12i ".mode": the strike m / knock / bring use (fm = always "fast")
+    Style = "melee",                 -- the strike of the RUN in progress: melee | knife | fast | flame | gun
+    FlameAim = nil }                 -- flame mode: the torso the mouse / gun aim hooks point at
+local MODES = { melee = "Melee Kill (fists)", knife = "Knife Light", fast = "Fast Kill (knife charge)",
+    flame = "Flame Kill", gun = "Gun Kill" }
 local stepMelee
 do
     local STANDOFF = 1.5   -- void hold: 1.5 studs behind their last real spot (+ tietest)
@@ -1158,6 +1163,7 @@ do
     -- phases + slam coroutine (each one a tie write = ~12+ RootRef writes a frame), PlatformStand,
     -- setFastReplication, FallenParts re-assert (the stand sets NaN at load), C-Sync.
     ----------------------------------------------------------------
+    local knifeStep, flameStep, gunStep
     local MK = { Rate = 0.03, Last = 0, Standoff = 2, DesyncJump = 40, Hrp = nil, LastLive = nil, Real = nil,
         NoteAt = 0 }
     local function findCombat()
@@ -1272,8 +1278,310 @@ do
         View = q[1]
     end
 
+    ----------------------------------------------------------------
+    -- 12-12i MODES (".mode"). Every strike runs inside stepMelee AFTER the shared checks (dead -> drop + void,
+    -- shield -> void, knocked -> Weld Stomp v5 / knock stop), so only the standing strike differs.
+    ----------------------------------------------------------------
+    local function reserveOf(name)   -- DataFolder.Inventory ammo count, nil = unknown
+        local df = STAND:FindFirstChild("DataFolder")
+        local inv = df and df:FindFirstChild("Inventory")
+        local v = inv and inv:FindFirstChild(name)
+        return v and tonumber(v.Value) or nil
+    end
+    local function buyAsync(prefix, done)   -- one shop trip in the background (BuyItem owns the body)
+        MELEE.Buying = true
+        task.spawn(function()
+            BuyItem(prefix, done, 8)
+            MELEE.Buying = false
+        end)
+    end
+
+    -- KNIFE LIGHT (the pre-12-12h m strike): glued 1.5 on their back, knife tapped (press + release) 10x/s
+    function knifeStep(r, hum, char, knife, t, tRoot, voidHold, now)
+        toolsAway(char, knife)
+        if knife.Parent ~= char then
+            if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
+            if not (voidHold or (TIE.Tied and TIE.TiedTo == tRoot)) then hide(r) return end
+            glue(r, t, tRoot, voidHold, now)
+            return
+        end
+        glue(r, t, tRoot, voidHold, now)
+        if CanSend("tool", 0.1) then
+            pcall(function() knife:Activate() end)
+            pcall(function() knife:Deactivate() end)
+        end
+    end
+
+    -- FLAME KILL (Revenant FlameKill): tied, 13 studs over their torso, the NOZZLE centred and pointing straight
+    -- down, fire held (Activate every frame) with the mouse / GunHandler aim hooked onto the torso. Auto-buys the
+    -- flamethrower and its ammo, reloads while topping up, emergency reload (in the void) when the mag runs dry.
+    -- Not ported: setFastReplication, FPDH re-assert (set at load), C-Sync routing.
+    local FL = { Tool = "[Flamethrower]", Height = 13, ReloadEvery = 1.5, LastReload = 0, Reloading = false,
+        ReloadStart = 0, ReloadTimeout = 4, EmptySince = nil }
+    local FL_DOWN = CFrame.Angles(-math.pi / 2, 0, 0)
+    local WORLD_DOWN = Vector3.new(0, -1, 0)
+    local function findTool(name)
+        local c, bp = STAND.Character, STAND:FindFirstChild("Backpack")
+        return (c and c:FindFirstChild(name)) or (bp and bp:FindFirstChild(name))
+    end
+    local function nozzleOf(flame)
+        local pt = flame:FindFirstChild("Part")
+        return (pt and pt:IsA("BasePart") and pt) or flame:FindFirstChild("Handle")
+    end
+    local function flameCF(r, torsoPos, nozzle)
+        local base = CFrame.new(torsoPos + Vector3.new(0, FL.Height, 0))
+        if not nozzle then return base * FL_DOWN end
+        local rc = r.CFrame
+        local rel = rc:PointToObjectSpace(nozzle.Position)
+        local look = rc:VectorToObjectSpace(nozzle.CFrame.LookVector)
+        if rel.Magnitude > 12 then return base * FL_DOWN end
+        local axis = look:Cross(WORLD_DOWN)
+        if axis.Magnitude < 1e-4 then return base * FL_DOWN end
+        local cf = base * CFrame.fromAxisAngle(axis.Unit, math.acos(math.clamp(look:Dot(WORLD_DOWN), -1, 1)))
+        local off = cf:PointToWorldSpace(rel) - torsoPos
+        return cf - Vector3.new(off.X, 0, off.Z)
+    end
+    local function flameOff(char)
+        MELEE.FlameAim = nil
+        local f = char and char:FindFirstChild(FL.Tool)
+        if f then pcall(function() f:Deactivate() end) end
+    end
+    local function flameReload(flame, char, hum)
+        if flame.Parent ~= char then pcall(function() hum:EquipTool(flame) end) end
+        if os.clock() - FL.LastReload < FL.ReloadEvery then return end
+        FL.LastReload = os.clock()
+        if CanSend("reload", 0.5) then pcall(function() MainEvent:FireServer("Reload", flame) end) end
+    end
+    function flameStep(r, hum, char, tc, tRoot, voidHold, now)
+        local flame = findTool(FL.Tool)
+        if not flame then
+            flameOff(char) hide(r)
+            buyAsync("[Flamethrower]", function() return findTool(FL.Tool) ~= nil end)
+            return
+        end
+        local a, mx = flame:FindFirstChild("Ammo"), flame:FindFirstChild("MaxAmmo")
+        a, mx = a and tonumber(a.Value), mx and tonumber(mx.Value)
+        if a and a <= 0 then
+            FL.EmptySince = FL.EmptySince or now
+            local res = reserveOf(FL.Tool)
+            if (res ~= nil and res <= 0) or (res == nil and now - FL.EmptySince > 4) then
+                flameOff(char) hide(r)
+                FL.EmptySince = nil
+                buyAsync("[Flamethrower Ammo]", function()
+                    local rr = reserveOf(FL.Tool)
+                    return rr ~= nil and rr > 0
+                end)
+                return
+            end
+            if not FL.Reloading then FL.Reloading, FL.ReloadStart, FL.LastReload = true, now, 0 end
+        else
+            FL.EmptySince = nil
+        end
+        if FL.Reloading then   -- emergency reload: wait in the void until full (or ReloadTimeout with a partial mag)
+            if not a or (mx and a >= mx) or (a > 0 and now - FL.ReloadStart > FL.ReloadTimeout) then
+                FL.Reloading = false
+            else
+                flameOff(char) hide(r)
+                flameReload(flame, char, hum)
+                return
+            end
+        end
+        if voidHold then flameOff(char) hide(r) return end   -- their position is broken: nothing to burn
+        toolsAway(char, flame)
+        if flame.Parent ~= char then pcall(function() hum:EquipTool(flame) end) end
+        local torso = tc:FindFirstChild("UpperTorso") or tRoot
+        tie(r, tRoot)
+        r.CFrame = flameCF(r, torso.Position, flame.Parent == char and nozzleOf(flame) or nil)
+        still(r)
+        if flame.Parent == char then
+            MELEE.FlameAim = torso
+            pcall(function() flame:Activate() end)
+        end
+    end
+    -- aim hooks (Revenant SilentAim.FlameAim): only answer while MELEE.FlameAim is set, else pass through
+    pcall(function()
+        if not (getrawmetatable and setreadonly) then return end
+        local mouse = STAND:GetMouse()
+        local wrap = newcclosure or function(f) return f end
+        local mt = getrawmetatable(game)
+        local oldIndex = mt.__index
+        setreadonly(mt, false)
+        mt.__index = wrap(function(self, key)
+            local fa = MELEE.FlameAim
+            if fa and (key == "Hit" or key == "Target" or key == "HitCFrame") and self == mouse and fa.Parent then
+                if key == "Target" then return fa end
+                return CFrame.new(fa.Position)
+            end
+            return oldIndex(self, key)
+        end)
+        setreadonly(mt, true)
+    end)
+    pcall(function()
+        local mod = require(game:GetService("ReplicatedStorage").Modules.GunHandler)
+        if type(mod) ~= "table" then return end
+        for _, key in ipairs({ "getAim", "GetAim" }) do
+            if type(mod[key]) == "function" then
+                local orig = mod[key]
+                mod[key] = function(...)
+                    local fa = MELEE.FlameAim
+                    if fa and fa.Parent then
+                        local origin, range
+                        for _, v in ipairs({ ... }) do
+                            if origin == nil and typeof(v) == "Vector3" then origin = v
+                            elseif range == nil and type(v) == "number" then range = v end
+                        end
+                        if origin then
+                            local d = fa.Position - origin
+                            local mag = d.Magnitude
+                            if mag > 0 then return d.Unit, (range and math.min(mag, range)) or mag end
+                        end
+                    end
+                    return orig(...)
+                end
+            end
+        end
+    end)
+
+    -- GUN KILL (Revenant GunKill, C-Sync off path): UNTIED (guns are never tied), strafe a random spot within
+    -- +-30 studs of their led position that has line of sight (6 tries, else 12 above them), held 0.05s; fire
+    -- every held gun ("ShootGun", handle, origin = the spot we were placed at LAST frame, led hit point, Head)
+    -- once a frame until its Ammo drops, then wait its ShootingCooldown - ping. Lead = finite-diff velocity over
+    -- 0.12s x 0.03s. Range check (gun Range x 0.95) + LOS before every send. Empty = void + Reload; no reserve =
+    -- buy ammo; no gun = buy [AUG]. Not ported: C-Sync desync, void-reload break spots (1e16), send-rate boost.
+    local GN = { Buy = "[AUG]", RX = 30, RY = 30, RZ = 30, Hold = 0.05, Off = nil, OffUntil = 0, OffChar = nil,
+        Placed = nil, PlacedChar = nil, Lead = 0.03, Window = 0.12, Jump = 60, MaxV = 600, Hist = {}, VChar = nil,
+        Vel = Vector3.zero, LastAmmo = setmetatable({}, { __mode = "k" }), WaitAt = setmetatable({}, { __mode = "k" }),
+        Gap = setmetatable({}, { __mode = "k" }), ReloadAt = 0, Ray = RaycastParams.new(), RayAt = 0, RayFor = nil }
+    GN.Ray.FilterType = Enum.RaycastFilterType.Exclude
+    local function isGun(tl)
+        return tl:IsA("Tool") and tl:FindFirstChild("Handle") and tl:FindFirstChild("Ammo") and tl:FindFirstChild("Range")
+            and tl.Name ~= FL.Tool and tl.Name ~= "[BrownBag]"
+    end
+    local function findGun()
+        local best
+        for _, h in ipairs({ STAND.Character or false, STAND:FindFirstChild("Backpack") or false }) do
+            if h then
+                for _, tl in ipairs(h:GetChildren()) do
+                    if isGun(tl) then
+                        if tl.Name == GN.Buy then return tl end
+                        best = best or tl
+                    end
+                end
+            end
+        end
+        return best
+    end
+    local function clear(from, to, tc)
+        local now = os.clock()
+        if now - GN.RayAt > 0.25 or GN.RayFor ~= tc then
+            local list = {}
+            local ign = workspace:FindFirstChild("Ignored")
+            if ign then list[#list + 1] = ign end
+            for _, pl in ipairs(Players:GetPlayers()) do if pl.Character then list[#list + 1] = pl.Character end end
+            GN.Ray.FilterDescendantsInstances = list
+            GN.RayAt, GN.RayFor = now, tc
+        end
+        local ok, hit = pcall(function() return workspace:Raycast(from, to - from, GN.Ray) end)
+        return ok and hit == nil
+    end
+    local function trackVel(tRoot)
+        local now, h = os.clock(), GN.Hist
+        if GN.VChar ~= tRoot.Parent then GN.VChar, h = tRoot.Parent, {} GN.Hist = h end
+        local pos = tRoot.Position
+        local last = h[#h]
+        if last and (pos - last.p).Magnitude > GN.Jump then h = {} GN.Hist = h end
+        h[#h + 1] = { p = pos, t = now }
+        while #h > 1 and now - h[1].t > GN.Window do table.remove(h, 1) end
+        local a, b = h[1], h[#h]
+        local v = (b.t - a.t > 0.03) and (b.p - a.p) / (b.t - a.t) or Vector3.zero
+        if v.Magnitude > GN.MaxV then v = Vector3.zero end
+        GN.Vel = v
+        return v
+    end
+    local function shotGap(g)
+        local c = GN.Gap[g]
+        if c then return c end
+        local cd
+        pcall(function() local v = g:FindFirstChild("ShootingCooldown", true) cd = v and tonumber(v.Value) end)
+        if not cd or cd < 0.02 then return 0.01 end
+        GN.Gap[g] = cd + 0.01
+        return GN.Gap[g]
+    end
+    local function reloading(char)
+        local be = char:FindFirstChild("BodyEffects")
+        local rl = be and be:FindFirstChild("Reload")
+        return rl ~= nil and rl:IsA("BoolValue") and rl.Value == true
+    end
+    function gunStep(r, hum, char, tc, tRoot, voidHold, now)
+        if TIE.Tied then untie(r) end   -- guns are never tied (one write, only if a stomp / strike left us tied)
+        local gun = findGun()
+        if not gun then
+            GN.Placed = nil hide(r)
+            buyAsync(GN.Buy, function() return findGun() ~= nil end)
+            return
+        end
+        toolsAway(char, gun)
+        if gun.Parent ~= char then
+            if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(gun) end) end
+            GN.Placed = nil hide(r)
+            return
+        end
+        local ammo = tonumber(gun.Ammo.Value) or 0
+        if ammo <= 0 then   -- empty: void, reload (ping-scaled wait), buy ammo if there's no reserve
+            GN.Placed = nil hide(r)
+            local res = reserveOf(gun.Name)
+            if res == 0 then
+                buyAsync(gun.Name:gsub("%]$", "") .. " Ammo]", function()
+                    local rr = reserveOf(gun.Name)
+                    return rr ~= nil and rr > 0
+                end)
+            elseif not reloading(char) and now - GN.ReloadAt > math.max(0.8, ping() * 2 + 0.3) then
+                GN.ReloadAt = now
+                pcall(function() MainEvent:FireServer("Reload", gun) end)
+            end
+            return
+        end
+        if voidHold then GN.Placed = nil hide(r) return end
+        local head = tc:FindFirstChild("Head") or tRoot
+        local vel = trackVel(tRoot)
+        local tp = tRoot.Position + vel * GN.Lead
+        -- fire from where the server already has us (last frame's spot), before moving
+        local origin = GN.PlacedChar == tc and GN.Placed
+        if origin and not (flag(tc, "K.O") or flag(tc, "SDeath") or tc:FindFirstChildOfClass("ForceField")
+            or tc:FindFirstChild("GRABBING_CONSTRAINT")) then
+            local hitPos = head.Position + vel * GN.Lead
+            local dist = (origin - hitPos).Magnitude
+            local rng = tonumber(gun.Range.Value)
+            if rng and dist > rng * 0.95 then GN.OffUntil = 0
+            elseif not clear(origin, hitPos, tc) then GN.OffUntil = 0
+            else
+                local last = GN.LastAmmo[gun]
+                if last and ammo < last then GN.WaitAt[gun] = now + math.max(0, shotGap(gun) - 0.01 - ping()) end
+                GN.LastAmmo[gun] = ammo
+                if now >= (GN.WaitAt[gun] or 0) then
+                    local h = gun:FindFirstChild("Handle")
+                    pcall(function() MainEvent:FireServer("ShootGun", h, origin, hitPos, head, Vector3.zero) end)
+                end
+            end
+        end
+        -- the strafe spot: a held random offset around their led position with line of sight
+        if not (GN.Off and now < GN.OffUntil and GN.OffChar == tc) then
+            local off
+            for _ = 1, 6 do
+                local o = Vector3.new((math.random() - 0.5) * 2 * GN.RX, (math.random() - 0.5) * 2 * GN.RY, (math.random() - 0.5) * 2 * GN.RZ)
+                if clear(tp + o, tp, tc) then off = o break end
+            end
+            GN.Off, GN.OffUntil, GN.OffChar = off or Vector3.new(0, 12, 0), now + GN.Hold, tc
+        end
+        local spot = tp + GN.Off
+        r.CFrame = CFrame.new(spot, Vector3.new(tp.X, spot.Y, tp.Z))
+        still(r)
+        GN.Placed, GN.PlacedChar = spot, tc
+    end
+
     function stepMelee(r, hum, char)
         MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinOff = nil, nil, nil, nil
+        if MELEE.FlameAim then MELEE.FlameAim = nil end   -- flameStep re-sets it on a frame it actually burns
         local q = MELEE.Queue
         for i = #q, 1, -1 do if not q[i].Parent then table.remove(q, i) end end
         if not (MELEE.Target and MELEE.Target.Parent) then MELEE.Target = q[1]; View = q[1] end
@@ -1295,7 +1603,7 @@ do
             rotate()
             return
         end
-        if shielded and not (MELEE.Kind == "fast" and #q < 2 and SanePart(tRoot) and shieldEnd(t)) then
+        if shielded and not (MELEE.Style == "fast" and #q < 2 and SanePart(tRoot) and shieldEnd(t)) then
             -- shielded: wait in the void (fm with ONE target pre-fires instead, see fastStep)
             MELEE.Stomp = nil
             hide(r)
@@ -1319,8 +1627,10 @@ do
         end
         local voidHold = MELEE.VoidChar == tc and now - MELEE.VoidAt < VOID_HOLD
         if MELEE.Buying then return end
-        local knife = MELEE.Kind == "fast" and findKnife()   -- only fm uses the knife (m / knock / bring = fists)
-        if MELEE.Kind == "fast" and not knife then
+        local style = MELEE.Style
+        local needKnife = style == "fast" or style == "knife"
+        local knife = needKnife and findKnife()
+        if needKnife and not knife then
             hide(r)
             MELEE.Buying = true
             task.spawn(function()
@@ -1353,11 +1663,14 @@ do
         MELEE.Stomp = nil
 
         -- standing, FAST KILL (fm): void target = wait (the under-feet spot needs their real position)
-        if MELEE.Kind == "fast" then
+        if style == "fast" then
             if voidHold then hide(r) return end
             fastStep(r, hum, char, knife, tRoot, tHum, shielded, t)
             return
         end
+        if style == "knife" then knifeStep(r, hum, char, knife, t, tRoot, voidHold, now) return end
+        if style == "flame" then flameStep(r, hum, char, tc, tRoot, voidHold, now) return end
+        if style == "gun" then gunStep(r, hum, char, tc, tRoot, voidHold, now) return end
 
         -- standing: MELEE KILL (m / knock / bring, see MK above). Fists in hand, tie + standoff pin, swing.
         local fists = findCombat()
@@ -1493,7 +1806,7 @@ do
         end
         local function done(msg)
             if gen ~= CmdGen then return end
-            MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "melee"
+            MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
             setView(nil)
             Mode = "void"
             if msg then Report(msg) end
@@ -1501,6 +1814,7 @@ do
         -- 1. knock (skipped if they're already down)
         if not knocked() then
             MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = { p }, p, nil, "knock"
+            MELEE.Style = MELEE.Mode
             View = p
             Mode = "melee"
             local t1 = os.clock() + (bring and 25 or 30)
@@ -1785,14 +2099,14 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, knock, bring, unm, view, unview, tp, fix, void, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, tie, tietest")
         return
     end
     local words = line:split(" ")
     local arg = words[2]
 
     if cmd == "summon" then
-        MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "melee"
+        MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "kill"
         setView(nil)
         Mode = "follow"
         Report("summon")
@@ -1804,10 +2118,21 @@ local function dispatch(raw)
         end
         if #list == 0 then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = list, list[1], nil
-        MELEE.Kind = cmd == "fm" and "fast" or "melee"
+        MELEE.Kind = "kill"
+        MELEE.Style = cmd == "fm" and "fast" or MELEE.Mode
         View = list[1]
         Mode = "melee"
-        Report((cmd == "fm" and "fast kill -> " or "m -> ") .. table.concat(names, ", "))
+        Report((cmd == "fm" and "fast kill -> " or ("m [" .. MELEE.Style .. "] -> ")) .. table.concat(names, ", "))
+    elseif cmd == "mode" then
+        local m = arg and arg:lower()
+        if m and MODES[m] then
+            MELEE.Mode = m
+            if Mode == "melee" and MELEE.Kind == "kill" and MELEE.Style ~= "fast" then MELEE.Style = m end   -- live switch
+        elseif m then
+            Report("mode: unknown '" .. m .. "' - melee, knife, fast, flame, gun")
+            return
+        end
+        Report("mode: " .. MELEE.Mode .. " = " .. MODES[MELEE.Mode] .. " (m / knock / bring)")
     elseif cmd == "knock" or cmd == "bring" then
         local p = gplr(arg)
         if not p then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
@@ -1815,7 +2140,7 @@ local function dispatch(raw)
         Report(cmd .. " -> " .. p.Name)
         MELEE.Act(p, cmd == "bring")
     elseif cmd == "unm" then
-        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "melee"
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
         setView(nil)
         Mode = "void"
         Report("unm - back to the void")
@@ -1879,7 +2204,7 @@ local function dispatch(raw)
         Report("void: " .. VOID.Mode .. ((VOID.Mode == "far" and " (Revenant default Far Void, 1e29)")
             or (VOID.Mode == "deep" and " (Revenant Deep Void, 8-10M out, re-rolled each entry)") or " (finite 150k, 100k, 150k)"))
     elseif cmd == "fix" then
-        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying, MELEE.Kind = {}, nil, nil, false, "melee"
+        MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Buying, MELEE.Kind = {}, nil, nil, false, "kill"
         Busy, BusyBy = false, nil
         setView(nil)
         Mode = "void"
