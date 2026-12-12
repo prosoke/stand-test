@@ -10,7 +10,7 @@ getgenv().Settings = {
 -- arg: "player" | "players" | "place" | nil   (drives the bar's autocomplete)
 local COMMANDS = {
     { name="summon",               desc="follow you on your right (CFrame, no fly)" },
-    { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Headbop Edit, 3 Take the L (summons first)" },
+    { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Headbop Edit, 3 Take the L; held through every command (paused during fm / flame kills), only emote stop ends it" },
     { name="m",      arg="players", desc="kill the target(s) with the current mode (default Melee Kill) every life until unm" },
     { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
     { name="knock",  arg="player",  desc="hit them with the current mode until knocked (no stomp), then back to the void" },
@@ -527,8 +527,8 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     VOID.Used = now
     return VOID.Spot
 end
-local SLOT = CFrame.new(3.5, 0, 0)   -- summon (12-12o): CFrame at the owner's RIGHT side, same height (was a hover 2 up behind)
-local BUILD = "12-12o"
+local SLOT = CFrame.new(3.5, 0, 6)   -- summon (12-12p): CFrame 3.5 to the owner's RIGHT + 6 BEHIND, same height
+local BUILD = "12-12q"
 warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: Revenant Melee Kill (fists, 2-stud approach-side standoff, anti-desync, charge hide, 33 swings/s) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
@@ -1054,12 +1054,14 @@ end
 
 --------------------------------------------------------------------
 -- 12-12o SUMMON = CFRAME FOLLOW at the owner's right (user: "no walk, follow like the cframe one, no fly"): every
--- frame the root goes onto owner.CFrame * SLOT (3.5 right, same height) + zero velocity, Running state, no hover.
+-- frame the root goes onto owner.CFrame * SLOT (3.5 right, 6 back, same height) + zero velocity, Running state, no hover.
 -- EMOTES (".emote 1-3", user's catalog emotes) = REVENANT AUTO EMOTE, 1:1: the catalog id is an emote asset (type
 -- 61, LoadAnimation can't play it) -> game:GetObjects("rbxassetid://id")[1] = the Animation with the REAL id
 -- (fallback: a raw Animation of the id). Loaded on the Animator (fallback Humanoid), Looped, Action4, and EVERY
 -- frame: every other track stopped, the emote re-played if it stopped, Looped / Action4 / weight 1 re-asserted;
--- respawn = rebuilt on the new body. Held while summoned; ".emote stop" or any other mode ends it.
+-- respawn = rebuilt on the new body. 12-12p (user): held through EVERYTHING (m / fm / knock / bring / void / summon /
+-- fix ...), like Revenant's Auto Emote holds through autokill; ONLY ".emote stop" ends it. 12-12q: paused (not
+-- ended) while fm / flame mode kills, see EmoteForce.
 --------------------------------------------------------------------
 Anim.Emotes = {
     { Name = "Pumpkin King", Id = "105381637724646" },
@@ -1101,6 +1103,13 @@ do
     end
     function Anim.EmoteForce()   -- every Heartbeat while an emote is on (Revenant aeForce)
         if not AE.N then return end
+        -- 12-12q (user): PAUSED while fm (Fast Kill) or flame mode is killing - fm times its hit off the knife swing
+        -- track and the flame's nozzle spot comes from the hold pose, so stopping their tracks breaks both. The
+        -- emote stays selected and comes back by itself after (melee / knife / gun keep it while killing).
+        if Mode == "melee" and (MELEE.Style == "fast" or MELEE.Style == "flame") then
+            if AE.Track then trackOff() end
+            return
+        end
         local hum = getHum(STAND)
         local animator = hum and hum:FindFirstChildOfClass("Animator")
         if not animator then return end
@@ -1132,7 +1141,6 @@ do
         if hum:GetState() ~= Enum.HumanoidStateType.Running then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
         r.CFrame = o.CFrame * SLOT
         still(r)
-        Anim.EmoteForce()
     end
 end
 
@@ -2170,7 +2178,6 @@ RS.Heartbeat:Connect(function()
         untie(TIE.TieRoot or r)
     end
     if not (r and hum) or Busy then return end
-    if Mode ~= "follow" and Anim.AE.N then Anim.EmoteStop() end   -- emotes only while summoned
 
     if Mode == "test" then
         hoverOff()   -- TieTest owns the body
@@ -2198,6 +2205,9 @@ RS.Heartbeat:Connect(function()
         end
     end
 end)
+-- 12-12p: the emote is forced AFTER the main loop every frame (connected later = runs later), in every mode and
+-- through shop trips, so a punch / knife / walk track a strike just started is stopped the same frame
+RS.Heartbeat:Connect(function() Anim.EmoteForce() end)
 
 --------------------------------------------------------------------
 -- 12-12j POWER (user: "enable the full power from Revenant's flagships"; the phone kick was setscriptable + a new
@@ -2292,11 +2302,7 @@ local function dispatch(raw)
             Report("emote 1-" .. #Anim.Emotes .. " (" .. table.concat(list, ", ") .. "), emote stop")
             return
         end
-        if Mode ~= "follow" then   -- emotes happen next to you: summon first
-            MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "kill"
-            setView(nil)
-            Mode = "follow"
-        end
+        if Mode == "void" then Mode = "follow" end   -- sitting in the void: come out next to you (never stops a kill)
         Anim.EmoteSet(n)
         Report("emote " .. n .. ": " .. Anim.Emotes[n].Name)
     elseif cmd == "m" or cmd == "fm" then
