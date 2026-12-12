@@ -11,10 +11,10 @@ getgenv().Settings = {
 local COMMANDS = {
     { name="summon",               desc="float behind you" },
     { name="m",      arg="players", desc="buy a knife and kill the target(s) every life until unm" },
-    { name="fk",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
+    { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
     { name="knock",  arg="player",  desc="knife them until knocked (no stomp), then back to the void" },
     { name="bring",  arg="player",  desc="knock, grab and carry them to you, drop" },
-    { name="unm",                  desc="stop the knife / fk / knock / bring, back to the void" },
+    { name="unm",                  desc="stop the knife / fm / knock / bring, back to the void" },
     { name="view",   arg="player", desc="spectate a target" },
     { name="unview",               desc="stop spectating" },
     { name="tp",     arg="place",  desc="bike you to a place" },
@@ -495,8 +495,8 @@ local MainEvent = game:GetService("ReplicatedStorage"):WaitForChild("MainEvent")
 -- under the map. NOT skido's 1e29 void: a 1e29 CFrame kicked the phone ("problem sending data").
 local VOID = CFrame.new(-897.66, -640.07, -709.88)
 local SLOT = CFrame.new(0.6, 2, 2)   -- summon: behind the owner's right shoulder
-local BUILD = "12-12c"
-warn("[Stand] build " .. BUILD .. " / m: knife light glue / fk: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest / void: under map")
+local BUILD = "12-12d"
+warn("[Stand] build " .. BUILD .. " / m: knife light glue / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest / void: under map")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -991,7 +991,7 @@ end
 --------------------------------------------------------------------
 local MELEE = { Queue = {}, Target = nil, Stomp = nil, Buying = false, PinRoot = nil, PinCF = nil, PinHum = nil,
     Last = { Char = nil, CF = nil }, VoidChar = nil, VoidAt = 0, VoidNote = 0,
-    Kind = "light" }   -- "light" = m (Knife Light), "fast" = fk (Fast Kill), "knock" = knock / bring (no stomp)
+    Kind = "light" }   -- "light" = m (Knife Light), "fast" = fm (Fast Kill), "knock" = knock / bring (no stomp)
 local stepMelee
 do
     local STANDOFF, TAP_GAP = 1.5, 0.1          -- Knife Light: 1.5 studs on their back, 10 taps/s (send limiter)
@@ -1183,7 +1183,7 @@ do
             return
         end
         if shielded and not (MELEE.Kind == "fast" and #q < 2 and SanePart(tRoot) and shieldEnd(t)) then
-            -- shielded: wait in the void (fk with ONE target pre-fires instead, see fastStep)
+            -- shielded: wait in the void (fm with ONE target pre-fires instead, see fastStep)
             MELEE.Stomp = nil
             hide(r)
             rotate()
@@ -1247,7 +1247,7 @@ do
         end
         MELEE.Stomp = nil
 
-        -- standing, FAST KILL (fk): void target = wait (the under-feet spot needs their real position)
+        -- standing, FAST KILL (fm): void target = wait (the under-feet spot needs their real position)
         if MELEE.Kind == "fast" then
             if voidHold then hide(r) return end
             fastStep(r, hum, char, knife, tRoot, tHum, shielded, t)
@@ -1615,6 +1615,28 @@ RS.Heartbeat:Connect(function()
     end
 end)
 
+--------------------------------------------------------------------
+-- ANTI STOMP (12-12d, Revenant Misc > Anti Stomp, user: "on by default, can't disable it"): the moment the
+-- stand is knocked, force a reset so it respawns instead of lying there getting stomped. No command or setting
+-- turns it off. Revenant forceReset: Dead state + Health 0 + BreakJoints. No untie write on the dying body
+-- (a self-part write at death froze Revenant's server position, 12-09); CharacterAdded clears the tie state.
+-- Fired once per body, retried every 0.5s if the body is still knocked and alive.
+--------------------------------------------------------------------
+do
+    local lastChar, lastAt = nil, 0
+    RS.Heartbeat:Connect(function()
+        local char = STAND.Character
+        if not (char and flag(char, "K.O")) then return end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return end
+        if char == lastChar and os.clock() - lastAt < 0.5 then return end
+        lastChar, lastAt = char, os.clock()
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Dead) end)
+        pcall(function() hum.Health = 0 end)
+        pcall(function() char:BreakJoints() end)
+    end)
+end
+
 STAND.CharacterAdded:Connect(function(char)
     -- new body: the old tie / humanoid lock died with the old root
     if TIE.Watch then TIE.Watch:Disconnect() end
@@ -1643,7 +1665,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fk, knock, bring, unm, view, unview, tp, fix, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, m, fm, knock, bring, unm, view, unview, tp, fix, tie, tietest")
         return
     end
     local words = line:split(" ")
@@ -1654,7 +1676,7 @@ local function dispatch(raw)
         setView(nil)
         Mode = "follow"
         Report("summon")
-    elseif cmd == "m" or cmd == "fk" then
+    elseif cmd == "m" or cmd == "fm" then
         local list, names = {}, {}
         for i = 2, #words do
             local p = gplr(words[i])
@@ -1662,10 +1684,10 @@ local function dispatch(raw)
         end
         if #list == 0 then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
         MELEE.Queue, MELEE.Target, MELEE.Stomp = list, list[1], nil
-        MELEE.Kind = cmd == "fk" and "fast" or "light"
+        MELEE.Kind = cmd == "fm" and "fast" or "light"
         View = list[1]
         Mode = "melee"
-        Report((cmd == "fk" and "fast kill -> " or "m -> ") .. table.concat(names, ", "))
+        Report((cmd == "fm" and "fast kill -> " or "m -> ") .. table.concat(names, ", "))
     elseif cmd == "knock" or cmd == "bring" then
         local p = gplr(arg)
         if not p then Report(cmd .. ": no player matches '" .. tostring(arg) .. "'") return end
