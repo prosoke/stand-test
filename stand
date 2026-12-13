@@ -1,6 +1,6 @@
 getgenv().Settings = {
-    FPSCAP      = false,     -- true = cap the stand at 30 fps, a number = that cap, false = off
-    LowGraphics = true,    -- strip textures / effects on the stand's client
+    FPSCAP      = true,     -- true = cap the stand at 30 fps, a number = that cap, false = off
+    LowGraphics = false,    -- strip textures / effects on the stand's client
     Hidescreen  = false,    -- turn 3D rendering off on the stand's client
 }
 
@@ -605,8 +605,8 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     return VOID.Spot
 end
 local SLOT = CFrame.new(3.5, 0, 6)   -- summon (12-12p): CFrame 3.5 to the owner's RIGHT + 6 BEHIND, same height
-local BUILD = "12-13b"
-warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
+local BUILD = "12-13c"
+warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -1687,10 +1687,10 @@ do
     -- +-30 studs of their led position that has line of sight (6 tries, else 12 above them), held 0.05s; fire
     -- every held gun ("ShootGun", handle, origin = the spot we were placed at LAST frame, led hit point, Head)
     -- once a frame until its Ammo drops, then wait its ShootingCooldown - ping. Lead = finite-diff velocity over
-    -- 0.12s x 0.03s. Range check (gun Range x 0.95) + LOS before every send. Empty = void + Reload; no reserve =
+    -- 0.12s x the AUTO PING LEAD (12-13c, see autoLead). Range check (gun Range x 0.95) + LOS before every send. Empty = void + Reload; no reserve =
     -- buy ammo; no gun = buy [AUG]. Not ported: C-Sync desync, void-reload break spots (1e16), send-rate boost.
     local GN = { Buy = "[AUG]", RX = 30, RY = 30, RZ = 30, Hold = 0.05, Off = nil, OffUntil = 0, OffChar = nil,
-        Placed = nil, PlacedChar = nil, Lead = 0.03, Window = 0.12, Jump = 60, MaxV = 600, Hist = {}, VChar = nil,
+        Placed = nil, PlacedChar = nil, Lead = 0.03, Ping = nil, LeadAdd = 0.1, LeadMin = 0.03, LeadMax = 0.6, Window = 0.12, Jump = 60, MaxV = 600, Hist = {}, VChar = nil,
         Vel = Vector3.zero, LastAmmo = setmetatable({}, { __mode = "k" }), WaitAt = setmetatable({}, { __mode = "k" }),
         Gap = setmetatable({}, { __mode = "k" }), ReloadAt = 0, Ray = RaycastParams.new(), RayAt = 0, RayFor = nil }
     GN.Ray.FilterType = Enum.RaycastFilterType.Exclude
@@ -1738,6 +1738,17 @@ do
         if v.Magnitude > GN.MaxV then v = Vector3.zero end
         GN.Vel = v
         return v
+    end
+    -- 12-13c AUTO PING LEAD (user: "ping based prediction like Revenant, but automatic since the stand can't be set
+    -- up"). Revenant's verified rule (SERVER-TRUST.md 2026-12-03 live 2-alt test): the server only TAKES a ShootGun
+    -- whose hit point matches the target's SERVER spot, and what we render is ~ping + the render buffer behind it,
+    -- so lead = velocity x (ping + 0.1). Ping = Data Ping (round trip) smoothed (EMA 0.1 a frame) so the phone's
+    -- jittery reading doesn't shake the aim; clamped 0.03-0.6s. Idle target = velocity 0 = no lead anyway.
+    local function autoLead()
+        local p = ping()
+        if p > 0 then GN.Ping = GN.Ping and GN.Ping + (p - GN.Ping) * 0.1 or p end
+        GN.Lead = math.clamp((GN.Ping or 0) + GN.LeadAdd, GN.LeadMin, GN.LeadMax)
+        return GN.Lead
     end
     local function shotGap(g)
         local c = GN.Gap[g]
@@ -1793,6 +1804,7 @@ do
         if voidHold then GN.Placed = nil hide(r) return end
         local head = tc:FindFirstChild("Head") or tRoot
         local vel = trackVel(tRoot)
+        autoLead()
         local tp = tRoot.Position + vel * GN.Lead
         -- fire from where the server already has us (last frame's spot), before moving
         local origin = GN.PlacedChar == tc and GN.Placed
