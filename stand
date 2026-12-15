@@ -9,7 +9,12 @@ getgenv().Settings = {
 --==================================================================
 -- arg: "player" | "players" | "place" | nil   (drives the bar's autocomplete)
 local COMMANDS = {
-    { name="summon",               desc="follow you on your right (CFrame, no fly)" },
+    { name="summon",               desc="follow you at this stand's spot (default right; set it with left / right / back / front / pos)" },
+    { name="left",   arg="player", desc="left [stand] - that stand's summon spot = your left (no name = every stand)" },
+    { name="right",  arg="player", desc="right [stand] - that stand's summon spot = your right (default)" },
+    { name="back",   arg="player", desc="back [stand] - that stand's summon spot = straight behind you" },
+    { name="front",  arg="player", desc="front [stand] - that stand's summon spot = in front of you" },
+    { name="pos",    arg="player", desc="pos [stand] <right> <back> [up] - custom summon spot in studs (negative = left / front / down)" },
     { name="emote",  arg="toggle",  desc="emote 1|2|3|stop - 1 Pumpkin King, 2 Sworn Protector of Kunlun, 3 Take the L; held through every command (paused during fm / flame kills), only emote stop ends it" },
     { name="m",      arg="players", desc="kill the target(s) with the current mode (default Melee Kill) every life until unm" },
     { name="fm",     arg="players", desc="FAST KILL: knife charge from the void, under their feet only on the swing, every life until unm" },
@@ -605,8 +610,17 @@ function VOID.CF()   -- where the stand sits while voiding (called every void fr
     return VOID.Spot
 end
 local SLOT = CFrame.new(3.5, 0, 6)   -- summon (12-12p): CFrame 3.5 to the owner's RIGHT + 6 BEHIND, same height
-local BUILD = "12-13e"
-warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
+-- 12-13f per-stand spot (user: "more than 1 bot summoned = they overlap, add .left / .right <stand>"): left / right /
+-- back / front / pos set THIS stand's SLOT, saved per account in stand_slot_<Name>.txt so it survives a rejoin.
+pcall(function()
+    local f = "stand_slot_" .. STAND.Name .. ".txt"
+    if not (isfile and readfile and isfile(f)) then return end
+    local x, y, z = readfile(f):match("^%s*([%-%d%.]+),([%-%d%.]+),([%-%d%.]+)")
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if x and y and z then SLOT = CFrame.new(x, y, z) end
+end)
+local BUILD = "12-13f"
+warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / per-stand summon spot: left|right|back|front|pos [stand] (saved per account) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -2433,13 +2447,34 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, sentry, power, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, left, right, back, front, pos, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, sentry, power, tie, tietest")
         return
     end
     local words = line:split(" ")
     local arg = words[2]
 
-    if cmd == "summon" then
+    if cmd == "left" or cmd == "right" or cmd == "back" or cmd == "front" or cmd == "pos" then
+        -- per-stand summon spot. First word = a stand name unless it's a number (pos) -> not this stand = ignore quietly
+        local i = 2
+        local who = words[i]
+        if who and not tonumber(who) then
+            local w = who:lower()
+            local n, d = STAND.Name:lower(), STAND.DisplayName:lower()
+            if not (n:find(w, 1, true) or d:find(w, 1, true)) then return end
+            i = i + 1
+        end
+        local x, y, z
+        if cmd == "pos" then
+            x, z, y = tonumber(words[i]), tonumber(words[i + 1]), tonumber(words[i + 2]) or 0
+            if not (x and z) then Report("pos [stand] <right> <back> [up] - e.g. pos " .. STAND.Name .. " -3.5 6") return end
+        else
+            local P = { right = { 3.5, 0, 6 }, left = { -3.5, 0, 6 }, back = { 0, 0, 7 }, front = { 0, 0, -6 } }
+            x, y, z = P[cmd][1], P[cmd][2], P[cmd][3]
+        end
+        SLOT = CFrame.new(x, y, z)
+        pcall(function() writefile("stand_slot_" .. STAND.Name .. ".txt", x .. "," .. y .. "," .. z) end)
+        Report("spot: " .. (cmd == "pos" and ("right " .. x .. ", back " .. z .. ", up " .. y) or cmd) .. (Mode == "follow" and "" or " (type summon)"))
+    elseif cmd == "summon" then
         MELEE.Queue, MELEE.Target, MELEE.Kind = {}, nil, "kill"
         setView(nil)
         Mode = "follow"
