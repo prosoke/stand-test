@@ -29,6 +29,8 @@ local COMMANDS = {
     { name="fix",                  desc="reset everything, back to the void" },
     { name="void",   arg="toggle",  desc="void far|deep|safe - far = Revenant default Far Void (default), deep = Deep Void, safe = finite 150k" },
     { name="tietest", arg="player", desc="tie diagnosis: tietest [name] [phase 1-4] [hidden|raw|engine] [writes/s] (no name = you)" },
+    { name="untie",  arg="toggle", desc="untie skido|once - skido = re-send the clear every frame for 3s after leaving a tie (default); once = one write, none at a kill" },
+    { name="linkcheck", arg="toggle", desc="linkcheck on|off - after every untie / drop, toast what the tie points at 0.5s + 1.5s later (stuck diagnosis)" },
     { name="power",  arg="toggle", desc="power on|off - Revenant full power while killing (default on); off = the verified light flow" },
     { name="tie",    arg="toggle", desc="tie on|off|hidden|raw|engine|<writes/s>|once - off = CFrame-only; route = how; number = writes/s" },
 }
@@ -619,8 +621,8 @@ pcall(function()
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     if x and y and z then SLOT = CFrame.new(x, y, z) end
 end)
-local BUILD = "12-13f"
-warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / per-stand summon spot: left|right|back|front|pos [stand] (saved per account) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
+local BUILD = "12-13i"
+warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / untie skido (clear every frame 3s after a tie, default) | once / linkcheck on|off (stuck diagnosis) / per-stand summon spot: left|right|back|front|pos [stand] (saved per account) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -804,7 +806,8 @@ end
 --------------------------------------------------------------------
 local TIE = { Tied = false, TiedTo = nil, TieRoot = nil, ScriptRoot = nil, LockedHum = nil, Watch = nil, Off = false,
     AttemptTo = nil, AttemptRoot = nil, AttemptAt = 0, Checked = true, Writes = 0, OkWrites = 0, RbFail = 0,
-    Route = "ref", Power = true, Kicked = nil, Rate = nil, Script = false, Fresh = false }
+    Route = "ref", Power = true, Kicked = nil, Rate = nil, Script = false, Fresh = false,
+    Clear = "skido", ClearFor = 3, LeftAt = nil }   -- 12-13i: see TIE.ClearNow
 -- 12-12b ROUTE "ref" (DEFAULT). User 12-12: "use how they apply the tie but use our new tie method". Our property
 -- (PhysicsRepRootRef via the attribute-laundered handle), but run with skido / moonstand's flow:
 --   * write EVERY call to tie() = every frame while glued (theirs: every Heartbeat). No once-per-target, no timer,
@@ -927,6 +930,8 @@ do
         if TIE.Watch then TIE.Watch:Disconnect() TIE.Watch = nil end
         TIE.AttemptTo, TIE.AttemptRoot, TIE.Checked = nil, nil, true   -- a later re-tie writes at once
         if not TIE.Tied then return end
+        TIE.Left = { Part = TIE.TiedTo, At = os.clock(), How = "untie write" }   -- 12-13h linkcheck
+        TIE.LeftAt = os.clock()   -- 12-13i: start of the every-frame clear
         TIE.Tied, TIE.TiedTo, TIE.TieRoot = false, nil, nil
         if not myRoot then return end
         if TIE.Route == "part" then   -- skido's untie: nil into the old property, once
@@ -950,8 +955,63 @@ do
             end)
         end
         TIE.AttemptTo, TIE.AttemptRoot, TIE.Checked = nil, nil, true
+        if TIE.Tied then
+            TIE.Left = { Part = TIE.TiedTo, At = os.clock(), How = "drop, no write" }   -- 12-13h
+            TIE.LeftAt = os.clock()   -- 12-13i
+        end
         TIE.Tied, TIE.TiedTo, TIE.TieRoot = false, nil, nil
     end
+    -- 12-13i SKIDO CLEAR (user: "they do untie - it's the old property, but look at the underlying logic"). skido never
+    -- relies on ONE write landing: every engaged frame it writes the tie, every void frame it writes the clear
+    -- (v375: PhysicsRepRootPart = nil, between fm swings and right after a kill too). We sent ONE clear after an fm
+    -- miss and NONE at a kill (Weld Stomp v5 drop), so when that one write didn't take / the engine didn't clear the
+    -- corpse link, nothing re-stated it and the server kept the stand on the spot (sometimes, main account only).
+    -- Now: every frame the stand is off a target (hide / follow) for ClearFor s after leaving a tie, write the clear
+    -- again: our "nil" = RootRef -> our own non-root part (Head; the engine resets that to the true empty), cached
+    -- handle like the tie; route "part" = skido's exact nil. "untie once" = the old one-shot / no-write-at-kill flow.
+    -- Measured against (Revenant, PC): 12-03 a 0.75s self-ref burst after a kill froze us on the corpse 2.4-5.4s,
+    -- 12-09 one self-Head write at the kill froze 1.85s - if stomps now stick EVERY time, that's this: "untie once".
+    function TIE.ClearNow(myRoot)
+        if not myRoot or TIE.Tied or TIE.Clear ~= "skido" or TIE.Off then return end
+        if not TIE.LeftAt or os.clock() - TIE.LeftAt > TIE.ClearFor then return end
+        if TIE.Route == "part" then
+            if sethiddenproperty then pcall(sethiddenproperty, myRoot, "PhysicsRepRootPart", nil) end
+            return
+        end
+        writeRef(myRoot, selfPart(myRoot))
+    end
+    -- 12-13h LINKCHECK (user: "after an fm miss / a stomp the stand sometimes stays on the spot, only on my main
+    -- account's screen"): server-side hold, two suspects - RootRef still on the target / corpse after we left (the
+    -- drop), or the self-Head untie write freezing us (Revenant 12-09). "linkcheck on": 0.5s and 1.5s after every
+    -- leave, read our RootRef and toast what it points at. Reads only, never writes.
+    TIE.Check = false
+    local function refName(v, left, myRoot)
+        if v == nil or tostring(v) == "nil" then return "nil (cleared)" end
+        local okn, full = pcall(function() return v:GetFullName() end)
+        full = okn and full or tostring(v)
+        local lf = left and select(2, pcall(function() return left:GetFullName() end))
+        if v == left or (lf and full == lf) then return "STILL ON " .. full end
+        local c = myRoot and myRoot.Parent
+        local cn = c and select(2, pcall(function() return c:GetFullName() end))
+        if cn and full:sub(1, #cn) == cn then return "own " .. (full:match("[^%.]+$") or full) end
+        return "other: " .. full
+    end
+    RS.Heartbeat:Connect(function()
+        local L = TIE.Left
+        if not L then return end
+        if not TIE.Check or TIE.Tied then TIE.Left = nil return end   -- off, or tied again (fm's next window)
+        local dt = os.clock() - L.At
+        local stage = (dt >= 1.5 and 2) or (dt >= 0.5 and 1) or 0
+        if stage == 0 or (L.Done or 0) >= stage then return end
+        L.Done = stage
+        local r = getRoot(STAND)
+        if not (r and gethiddenproperty) then TIE.Left = nil return end
+        local ok, v = pcall(gethiddenproperty, r, "PhysicsRepRootRef")
+        local who = L.Part and L.Part.Parent and L.Part.Parent.Name or "?"
+        Report(string.format("linkcheck %.1fs after %s (%s): RootRef = %s", dt, L.How, who,
+            ok and refName(v, L.Part, r) or "unreadable"))
+        if stage == 2 then TIE.Left = nil end
+    end)
     function tie(myRoot, part)
         if not (myRoot and part) then return end
         if TIE.Off then untie(myRoot) return end   -- "tie off": CFrame-only glue
@@ -1030,6 +1090,7 @@ end
 -- untie + sit in the void (skido "return to void")
 local function hide(r)
     untie(r)
+    TIE.ClearNow(r)   -- 12-13i skido: re-state the clear every void frame after a tie
     r.CFrame = VOID.CF()
     still(r)
 end
@@ -1197,7 +1258,9 @@ do
         -- 12-12q (user): PAUSED while fm (Fast Kill) or flame mode is killing - fm times its hit off the knife swing
         -- track and the flame's nozzle spot comes from the hold pose, so stopping their tracks breaks both. The
         -- emote stays selected and comes back by itself after (melee / knife / gun keep it while killing).
-        if Mode == "melee" and (MELEE.Style == "fast" or MELEE.Style == "flame") then
+        -- 12-13g: was MELEE.Style here = a nil global (MELEE is declared further down) = error every frame while
+        -- killing with an emote on; stepMelee now copies the style into Anim.Style
+        if Mode == "melee" and (Anim.Style == "fast" or Anim.Style == "flame") then
             if AE.Track then trackOff() end
             return
         end
@@ -1228,6 +1291,7 @@ do
     function Anim.Follow(r, hum, o)
         hoverOff()
         untie(r)
+        TIE.ClearNow(r)   -- 12-13i: sentry / summon right after a kill
         if hum.Sit then hum.Sit = false end
         if hum:GetState() ~= Enum.HumanoidStateType.Running then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
         r.CFrame = o.CFrame * SLOT
@@ -1859,6 +1923,7 @@ do
     end
 
     function stepMelee(r, hum, char)
+        Anim.Style = MELEE.Style   -- 12-13g: emote pause check (Anim.EmoteForce runs above MELEE's scope)
         MELEE.PinRoot, MELEE.PinCF, MELEE.PinHum, MELEE.PinFists, MELEE.PinFlame, MELEE.PinKnife = nil, nil, nil, nil, nil, nil
         if MELEE.FlameAim then MELEE.FlameAim = nil end   -- flameStep re-sets it on a frame it actually burns
         local q = MELEE.Queue
@@ -2423,7 +2488,7 @@ STAND.CharacterAdded:Connect(function(char)
     -- new body: the old tie / humanoid lock died with the old root
     if TIE.Watch then TIE.Watch:Disconnect() end
     TIE.Tied, TIE.TiedTo, TIE.TieRoot, TIE.ScriptRoot, TIE.LockedHum, TIE.Watch = false, nil, nil, nil, nil, nil
-    TIE.AttemptTo, TIE.AttemptRoot = nil, nil
+    TIE.AttemptTo, TIE.AttemptRoot, TIE.LeftAt, TIE.Left = nil, nil, nil, nil
     MELEE.Stomp, MELEE.Buying = nil, false
     Busy, BusyBy = false, nil
     local r = char:WaitForChild("HumanoidRootPart", 10)
@@ -2447,7 +2512,7 @@ end
 local function dispatch(raw)
     local line, cmd = normalize(raw)
     if cmd == "" or not CMD_BY_NAME[cmd] then
-        Report("unknown command '" .. tostring(cmd) .. "' - summon, left, right, back, front, pos, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, sentry, power, tie, tietest")
+        Report("unknown command '" .. tostring(cmd) .. "' - summon, left, right, back, front, pos, emote, m, fm, mode, knock, bring, unm, view, unview, tp, fix, void, sentry, power, tie, tietest, untie, linkcheck")
         return
     end
     local words = line:split(" ")
@@ -2575,6 +2640,14 @@ local function dispatch(raw)
             .. " " .. ((rate or TIE.Rate) and ((rate or TIE.Rate) .. "/s") or "once")
             .. (((script == nil) and TIE.Script or script) and " script" or " noscript"))
         TieTest(p, phase, route, rate, script)
+    elseif cmd == "untie" then
+        local a = arg and arg:lower()
+        if a == "once" or a == "skido" then TIE.Clear = a end
+        Report("untie: " .. TIE.Clear .. (TIE.Clear == "skido" and " (clear re-sent every frame for " .. TIE.ClearFor .. "s after leaving a tie)" or " (one write after a miss, none at a kill)"))
+    elseif cmd == "linkcheck" then
+        local a = arg and arg:lower()
+        TIE.Check = not (a == "off" or a == "0")
+        Report("linkcheck " .. (TIE.Check and "ON - toasts what the tie points at 0.5s / 1.5s after each untie / drop" or "off"))
     elseif cmd == "power" then
         local a = arg and arg:lower()
         if a == "on" or a == "off" then TIE.Power = a == "on" end
