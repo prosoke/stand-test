@@ -1,6 +1,6 @@
 getgenv().Settings = {
-    FPSCAP      = false,     -- true = cap the stand at 30 fps, a number = that cap, false = off
-    LowGraphics = true,    -- strip textures / effects on the stand's client
+    FPSCAP      = true,     -- true = cap the stand at 30 fps, a number = that cap, false = off
+    LowGraphics = false,    -- strip textures / effects on the stand's client
     Hidescreen  = false,    -- turn 3D rendering off on the stand's client
 }
 
@@ -621,8 +621,8 @@ pcall(function()
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     if x and y and z then SLOT = CFrame.new(x, y, z) end
 end)
-local BUILD = "12-13j"
-warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / untie skido (clear every frame 3s after leaving a LIVE target, never after a kill, default) | once / linkcheck on|off (stuck diagnosis) / per-stand summon spot: left|right|back|front|pos [stand] (saved per account) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
+local BUILD = "12-13k"
+warn("[Stand] build " .. BUILD .. " / mode melee|knife|fast|flame|gun for m + knock + bring (default melee) / melee: simple fists kill (tied 2 behind the torso, charged every pass, no charge check, same spot for void targets) / void/desync targets: every tie strike stays tied (no void hold, no untie) / no RootRef write when leaving after a kill, a sentry kill or an fm miss (drop) / untie skido (clear every frame 3s after other live-target unties, default) | once / linkcheck on|off (stuck diagnosis) / per-stand summon spot: left|right|back|front|pos [stand] (saved per account) / far void (1e29 / deep 8-10M): flame stays tied but holds fire, gun baits just under it (1M) / gun: auto ping lead (vel x (smoothed ping + 0.1)) / fm: fast kill (knife charge, under feet in the 1.0-1.6 swing window, FF pre-fire) / knock + bring / anti stomp ALWAYS ON (reset when knocked) / stomp = Weld Stomp v5 (tied to the torso until the kill, NO untie write at knock or kill) / void: Revenant Far Void default (void deep / void safe), FPDH NaN, no pads / tie: 12-12b route REF default (our RootRef handle, applied the skido way: every frame while glued, one cached handle per part, no setscriptable, no humanoid lock, one Head untie) / 12-12a route part (raw PhysicsRepRootPart) / old routes: mobile 12-07h (one handle per part, ONE write per target, no rewrite / re-assert, readback report-only, non-root untie) + 12-07i write routes hidden/raw/engine + kick-frozen crumb + 12-07j fixed write rate (test) + 12-11a setscriptable OFF by default (tie script = on) + void hold on last real spot + stale guard + tietest ")
 
 -- state (skido Bot.State, trimmed)
 local Mode   = "void"   -- "void" | "follow" | "melee"
@@ -1433,6 +1433,7 @@ do
         toolsAway(char, knife)
         if knife.Parent ~= char then
             if CanSend("equip", 0.3) then pcall(function() hum:EquipTool(knife) end) end
+            if TIE.Tied then TIE.Drop() end   -- 12-13k: leave with no write (see below)
             hide(r)
             return
         end
@@ -1444,7 +1445,10 @@ do
             MELEE.PinRoot, MELEE.PinHum = tRoot, tHum
             return
         end
-        hide(r)                               -- charging / recovering: untie once + wait in the void
+        -- 12-13k (user: "release the patch for the knife attempt 2 too" = fm missed, charging again): leave the
+        -- target with NO write, like the stomp fix (TIE.Drop), instead of the self-Head untie write + clear
+        if TIE.Tied then TIE.Drop() end
+        hide(r)                               -- charging / recovering: wait in the void
         if tp or os.clock() - FAST.Last < FAST.Rate then return end
         if shielded then
             local fe = shieldEnd(target)
@@ -2399,6 +2403,10 @@ do
         return p
     end
     local function finish(why)
+        -- 12-13k (user: "the no-write fix worked for stomps, release it for sentry too"): this check can see the
+        -- kill BEFORE stepMelee's dead branch does (same Heartbeat). It switched Mode while still tied, so the next
+        -- hide / Follow sent the self-Head untie WRITE at the kill = the corpse freeze. Drop first: no write.
+        if TIE.Tied then TIE.Drop() end
         SN.Target = nil
         MELEE.Queue, MELEE.Target, MELEE.Stomp, MELEE.Kind = {}, nil, nil, "kill"
         setView(nil)
