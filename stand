@@ -1,6 +1,6 @@
 getgenv().Settings = {
-    FPSCAP      = true,     -- true = cap the stand at 30 fps, a number = that cap, false = off
-    LowGraphics = false,    -- strip textures / effects on the stand's client
+    FPSCAP      = false,     -- true = cap the stand at 30 fps, a number = that cap, false = off
+    LowGraphics = true,    -- strip textures / effects on the stand's client
     Hidescreen  = false,    -- turn 3D rendering off on the stand's client
 }
 
